@@ -188,6 +188,31 @@ select pg_temp.check((select count(*) = 1 from public.shifts), 'el camarero ve e
 update public.shifts set ends_at = ends_at + interval '1 hour';
 select pg_temp.check((select ends_at - starts_at = interval '8 hours' from public.shifts), 'el camarero no puede cambiar el cuadrante');
 
+-- Cambio de turno: lo pide quien tiene el turno (con su PIN); solo el gerente lo aprueba.
+reset role;
+insert into public.shifts (restaurant_id, staff_id, starts_at, ends_at)
+values (current_setting('tf.rid')::uuid, current_setting('tf.carlos')::uuid, now() + interval '2 days', now() + interval '2 days 8 hours');
+select set_config('tf.next_shift', (select id::text from public.shifts where starts_at > now()), false);
+set role authenticated;
+select pg_temp.expect_error($$ select public.request_shift_swap(current_setting('tf.rid')::uuid, '5678', current_setting('tf.next_shift')::uuid, null, '') $$, '%no es tuyo%');
+select pg_temp.expect_error($$ select public.request_shift_swap(current_setting('tf.rid')::uuid, '1234', (select id from public.shifts where starts_at <= now()), null, '') $$, '%ya ha empezado%');
+select pg_temp.expect_error($$ select public.request_shift_swap(current_setting('tf.rid')::uuid, '1234', current_setting('tf.next_shift')::uuid, current_setting('tf.carlos')::uuid, '') $$, '%otra persona%');
+select pg_temp.check((select (public.request_shift_swap(current_setting('tf.rid')::uuid, '1234', current_setting('tf.next_shift')::uuid, current_setting('tf.marta')::uuid, 'Tengo médico')).swap_requested), 'el camarero pide el cambio con su PIN');
+select pg_temp.check((select swap_to_staff_id = current_setting('tf.marta')::uuid and swap_note = 'Tengo médico' from public.shifts where id = current_setting('tf.next_shift')::uuid), 'la solicitud guarda a quién y la nota');
+select pg_temp.expect_error($$ select public.resolve_shift_swap(current_setting('tf.rid')::uuid, current_setting('tf.next_shift')::uuid, true, current_setting('tf.marta')::uuid) $$, '%Solo el gerente%');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+select pg_temp.expect_error($$ select public.resolve_shift_swap(current_setting('tf.rid')::uuid, current_setting('tf.next_shift')::uuid, true, null) $$, '%quién se queda%');
+select pg_temp.check((select (public.resolve_shift_swap(current_setting('tf.rid')::uuid, current_setting('tf.next_shift')::uuid, true, current_setting('tf.marta')::uuid)).staff_id = current_setting('tf.marta')::uuid), 'el gerente aprueba y el turno pasa a Marta');
+select pg_temp.check((select not swap_requested and swap_to_staff_id is null from public.shifts where id = current_setting('tf.next_shift')::uuid), 'al aprobar se limpia la solicitud');
+select pg_temp.expect_error($$ select public.resolve_shift_swap(current_setting('tf.rid')::uuid, current_setting('tf.next_shift')::uuid, false) $$, '%ningún cambio%');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
+select public.request_shift_swap(current_setting('tf.rid')::uuid, '5678', current_setting('tf.next_shift')::uuid, null, '');
+select public.request_shift_swap(current_setting('tf.rid')::uuid, '5678', current_setting('tf.next_shift')::uuid, null, '', true);
+select pg_temp.check((select not swap_requested from public.shifts where id = current_setting('tf.next_shift')::uuid), 'quien pidió el cambio puede retirarlo');
+reset role;
+delete from public.shifts where id = current_setting('tf.next_shift')::uuid;
+set role authenticated;
+
 -- Fichaje sin conexión: llega después con su hora real (máximo 12 h atrás, nunca antes del anterior).
 select pg_temp.expect_error($$ select public.clock_staff(current_setting('tf.marta')::uuid, 'in', now() - interval '13 hours') $$, '%no es válida%');
 select public.clock_staff(current_setting('tf.marta')::uuid, 'in', now() - interval '2 hours');

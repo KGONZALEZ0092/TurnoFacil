@@ -64,7 +64,8 @@ declare
     'bound_devices.revoked_at', 'bound_devices.battery_level', 'bound_devices.battery_charging',
     'pin_auth_attempts.restaurant_id', 'pin_auth_attempts.actor_user_id', 'pin_auth_attempts.device_key',
     'pin_auth_attempts.success', 'pin_auth_attempts.reason', 'pin_auth_attempts.created_at',
-    'shifts.restaurant_id', 'shifts.staff_id', 'shifts.starts_at', 'shifts.ends_at', 'shifts.zone_id'];
+    'shifts.restaurant_id', 'shifts.staff_id', 'shifts.starts_at', 'shifts.ends_at', 'shifts.zone_id',
+    'shifts.swap_requested', 'shifts.swap_approved_by'];
   -- Valores que TurnoFácil escribe en columnas de texto existentes.
   needed_values jsonb := '{
     "tables.status": ["free", "occupied", "bill_requested", "cleaning"],
@@ -92,7 +93,7 @@ declare
     'checkout_table', 'close_shift', 'current_shift', 'delete_floor_elements', 'create_temporary_link',
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
     'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat',
-    'clock_staff_by_pin', 'correct_work_session'];
+    'clock_staff_by_pin', 'correct_work_session', 'request_shift_swap', 'resolve_shift_swap', 'tf_shifts_guard'];
 begin
   -- 1) Columnas
   foreach v in array required_cols loop
@@ -210,6 +211,12 @@ alter table public.cash_shifts
   add column if not exists tip_split_mode text check (tip_split_mode in ('hours', 'weight', 'equal')),
   add column if not exists closed_by uuid references auth.users (id) on delete set null;
 create unique index if not exists cash_shifts_one_open_idx on public.cash_shifts (restaurant_id) where closed_at is null;
+
+-- Cuadrante: detalle de la solicitud de cambio de turno (swap_requested ya existe).
+alter table public.shifts
+  add column if not exists swap_to_staff_id uuid references public.staff_members (id) on delete set null,
+  add column if not exists swap_note text check (char_length(swap_note) <= 200),
+  add column if not exists swap_requested_at timestamptz;
 
 -- Comandas: una abierta por mesa como mucho.
 create unique index if not exists orders_one_open_per_table_idx on public.orders (table_id) where status = 'open';
@@ -1517,19 +1524,132 @@ begin
 end;
 $$;
 
+-- Si un turno cambia de persona (lo mueve el gerente), la solicitud de cambio pendiente deja de valer.
+create function public.tf_shifts_guard()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if new.staff_id is distinct from old.staff_id then
+    new.swap_requested := false;
+    new.swap_to_staff_id := null;
+    new.swap_note := null;
+    new.swap_requested_at := null;
+  end if;
+  return new;
+end;
+$$;
+create trigger tf_shifts_guard before update on public.shifts
+  for each row execute function public.tf_shifts_guard();
+
+-- Pedir (o retirar) un cambio de turno propio. Quien lo pide se identifica con su PIN (kiosco).
+create function public.request_shift_swap(
+  p_restaurant_id uuid, p_pin text, p_shift_id uuid, p_to_staff_id uuid, p_note text, p_withdraw boolean default false)
+returns public.shifts
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_staff_id uuid;
+  v_shift public.shifts;
+begin
+  select v.id into v_staff_id from public.verify_staff_pin(p_restaurant_id, p_pin, false) v;
+  if v_staff_id is null then
+    raise exception 'PIN no válido' using errcode = '42501';
+  end if;
+  select * into v_shift from public.shifts s
+   where s.id = p_shift_id and s.restaurant_id = p_restaurant_id for update;
+  if v_shift.id is null then
+    raise exception 'Turno no encontrado' using errcode = 'P0002';
+  end if;
+  if v_shift.staff_id <> v_staff_id then
+    raise exception 'Ese turno no es tuyo' using errcode = '42501';
+  end if;
+  if coalesce(p_withdraw, false) then
+    update public.shifts set swap_requested = false, swap_to_staff_id = null, swap_note = null, swap_requested_at = null
+     where id = v_shift.id returning * into v_shift;
+    return v_shift;
+  end if;
+  if v_shift.starts_at <= now() then
+    raise exception 'Ese turno ya ha empezado' using errcode = '22023';
+  end if;
+  if p_to_staff_id = v_staff_id then
+    raise exception 'Elige a otra persona' using errcode = '22023';
+  end if;
+  if p_to_staff_id is not null and not exists (
+    select 1 from public.staff_members s where s.id = p_to_staff_id and s.restaurant_id = p_restaurant_id and s.active) then
+    raise exception 'Empleado no encontrado' using errcode = 'P0002';
+  end if;
+  if char_length(trim(coalesce(p_note, ''))) > 200 then
+    raise exception 'La nota es demasiado larga (máx. 200)' using errcode = '22023';
+  end if;
+  update public.shifts
+     set swap_requested = true, swap_to_staff_id = p_to_staff_id, swap_note = nullif(trim(coalesce(p_note, '')), ''),
+         swap_requested_at = now(), swap_approved_by = null
+   where id = v_shift.id returning * into v_shift;
+  return v_shift;
+end;
+$$;
+
+-- Gerente: aprobar (el turno pasa a otra persona) o rechazar un cambio pedido.
+create function public.resolve_shift_swap(p_restaurant_id uuid, p_shift_id uuid, p_approve boolean, p_to_staff_id uuid default null)
+returns public.shifts
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_shift public.shifts;
+begin
+  if not public.tf_is_manager(p_restaurant_id) then
+    raise exception 'Solo el gerente puede aprobar cambios de turno' using errcode = '42501';
+  end if;
+  select * into v_shift from public.shifts s
+   where s.id = p_shift_id and s.restaurant_id = p_restaurant_id for update;
+  if v_shift.id is null then
+    raise exception 'Turno no encontrado' using errcode = 'P0002';
+  end if;
+  if not v_shift.swap_requested then
+    raise exception 'Ese turno no tiene ningún cambio pedido' using errcode = '22023';
+  end if;
+  if not coalesce(p_approve, false) then
+    update public.shifts set swap_requested = false, swap_to_staff_id = null, swap_note = null, swap_requested_at = null
+     where id = v_shift.id returning * into v_shift;
+    return v_shift;
+  end if;
+  if p_to_staff_id is null or p_to_staff_id = v_shift.staff_id then
+    raise exception 'Elige quién se queda el turno' using errcode = '22023';
+  end if;
+  if not exists (select 1 from public.staff_members s where s.id = p_to_staff_id and s.restaurant_id = p_restaurant_id and s.active) then
+    raise exception 'Empleado no encontrado' using errcode = 'P0002';
+  end if;
+  if exists (select 1 from public.shifts s
+              where s.restaurant_id = p_restaurant_id and s.staff_id = p_to_staff_id and s.id <> v_shift.id
+                and s.starts_at = v_shift.starts_at) then
+    raise exception 'Esa persona ya tiene ese turno ese día' using errcode = '23505';
+  end if;
+  -- tf_shifts_guard limpia la solicitud al cambiar de persona.
+  update public.shifts set staff_id = p_to_staff_id where id = v_shift.id returning * into v_shift;
+  return v_shift;
+end;
+$$;
+
 -- Permisos de ejecución: solo las funciones de TurnoFácil (no se tocan las *_rpc existentes).
 -- Supabase da EXECUTE a anon por defecto: se quita en todas; las internas tampoco para authenticated.
 do $grants$
 declare
   f record;
   internal text[] := array['issue_activation_code', 'tf_revoke_devices_of_links', 'tf_bind_device', 'tf_device_json',
-                           'tf_manager_request_json', 'tf_tables_guard', 'tf_order_items_guard', 'tf_slugify'];
+                           'tf_manager_request_json', 'tf_tables_guard', 'tf_order_items_guard', 'tf_slugify',
+                           'tf_shifts_guard'];
   client text[] := array['tf_role', 'tf_is_member', 'tf_is_manager', 'tf_my_restaurants',
     'activate_restaurant', 'issue_activation_code', 'verify_staff_pin', 'lock_device_session', 'set_staff_pin', 'clock_staff',
     'current_shift', 'checkout_table', 'close_shift', 'delete_floor_elements', 'create_temporary_link',
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
     'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat',
-    'clock_staff_by_pin', 'correct_work_session'];
+    'clock_staff_by_pin', 'correct_work_session', 'request_shift_swap', 'resolve_shift_swap'];
 begin
   for f in select p.oid::regprocedure as sig, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
             where n.nspname = 'public' and p.proname = any (internal || client) loop

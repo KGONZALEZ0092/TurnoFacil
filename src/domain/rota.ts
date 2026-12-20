@@ -22,7 +22,35 @@ export interface RotaShift {
   startsAt: IsoDateTime;
   endsAt: IsoDateTime;
   zoneId: Id | null;
+  /** Solicitud de cambio pendiente (la pide quien tiene el turno; la aprueba el gerente). */
+  swap: ShiftSwap | null;
 }
+
+export interface ShiftSwap {
+  /** Compañero propuesto; null = cualquiera (decide el gerente). */
+  toStaffId: Id | null;
+  note: string;
+  requestedAt: IsoDateTime;
+}
+
+export interface ShiftSwapRequest {
+  /** PIN de quien tiene el turno: lo comprueba el servidor. */
+  pin: string;
+  shiftId: Id;
+  toStaffId: Id | null;
+  note: string;
+  /** true = retirar la solicitud. */
+  withdraw?: boolean;
+}
+
+export interface ShiftSwapResolution {
+  shiftId: Id;
+  approve: boolean;
+  /** Obligatorio al aprobar: quién se queda el turno. */
+  toStaffId?: Id | null;
+}
+
+export const MAX_SWAP_NOTE = 200;
 
 export interface RotaShiftInput {
   id?: Id;
@@ -92,7 +120,27 @@ export function shiftDate(startsAt: IsoDateTime): LocalDate {
 }
 
 export function buildRotaShift(input: RotaShiftInput, id: Id): RotaShift {
-  return { id, staffId: input.staffId, date: input.date, slot: input.slot, zoneId: input.zoneId ?? null, ...slotTimes(input.date, input.slot) };
+  return { id, staffId: input.staffId, date: input.date, slot: input.slot, zoneId: input.zoneId ?? null, ...slotTimes(input.date, input.slot), swap: null };
+}
+
+/** Se puede pedir cambio de un turno propio que aún no ha empezado, a otra persona. */
+export function validateSwapRequest(shift: RotaShift, staffId: Id, toStaffId: Id | null, note: string, now: number): string | null {
+  if (shift.staffId !== staffId) return "Ese turno no es tuyo";
+  if (Date.parse(shift.startsAt) <= now) return "Ese turno ya ha empezado";
+  if (toStaffId === staffId) return "Elige a otra persona";
+  if (note.trim().length > MAX_SWAP_NOTE) return `La nota es demasiado larga (máx. ${MAX_SWAP_NOTE})`;
+  return null;
+}
+
+/** Al aprobar: el compañero no puede tener ya ese mismo turno ese día. */
+export function validateSwapApproval(shift: RotaShift, toStaffId: Id | null | undefined, sameDay: readonly RotaShift[]): string | null {
+  if (!shift.swap) return "Ese turno no tiene ningún cambio pedido";
+  if (!toStaffId) return "Elige quién se queda el turno";
+  if (toStaffId === shift.staffId) return "Elige a otra persona";
+  if (sameDay.some((s) => s.id !== shift.id && s.staffId === toStaffId && s.date === shift.date && s.slot === shift.slot)) {
+    return "Esa persona ya tiene ese turno ese día";
+  }
+  return null;
 }
 
 export function validateRotaShiftInput(input: RotaShiftInput): string | null {

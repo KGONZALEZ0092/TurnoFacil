@@ -733,6 +733,8 @@ export class OfflineRepository implements Repository {
   decideManagerBindRequest: Repository["decideManagerBindRequest"] = (id, approve) => this.inner.decideManagerBindRequest(id, approve);
   upsertRotaShift: Repository["upsertRotaShift"] = (input) => this.inner.upsertRotaShift(input);
   deleteRotaShift: Repository["deleteRotaShift"] = (id) => this.inner.deleteRotaShift(id);
+  requestShiftSwap: Repository["requestShiftSwap"] = (input) => this.inner.requestShiftSwap(input);
+  resolveShiftSwap: Repository["resolveShiftSwap"] = (input) => this.inner.resolveShiftSwap(input);
 
   listRotaShifts(range: { from: string; to: string }) {
     return this.read("listRotaShifts", [range], () => this.inner.listRotaShifts(range));

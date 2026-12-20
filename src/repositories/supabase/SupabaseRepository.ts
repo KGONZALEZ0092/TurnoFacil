@@ -6,7 +6,7 @@ import { bindDeviceWithToken } from "./session";
 import { distributeTips } from "../../domain/tips";
 import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { workedHoursByStaff } from "../../domain/timeTracking";
-import { addDays, parseLocalDate, slotTimes, validateRotaShiftInput, type LocalDate, type RotaShift, type RotaShiftInput } from "../../domain/rota";
+import { addDays, parseLocalDate, slotTimes, validateRotaShiftInput, type LocalDate, type RotaShift, type RotaShiftInput, type ShiftSwapRequest, type ShiftSwapResolution } from "../../domain/rota";
 import type { SessionCorrection } from "../../domain/timeReport";
 import type {
   BoundDevice,
@@ -706,6 +706,38 @@ export class SupabaseRepository implements Repository {
 
   async deleteRotaShift(shiftId: Id): Promise<void> {
     await this.run(this.db.from("shifts").delete().eq("restaurant_id", this.restaurantId).eq("id", shiftId));
+  }
+
+  async requestShiftSwap(input: ShiftSwapRequest): Promise<RotaShift> {
+    return toRotaShift(
+      await this.run(
+        this.db
+          .rpc("request_shift_swap", {
+            p_restaurant_id: this.restaurantId,
+            p_pin: input.pin,
+            p_shift_id: input.shiftId,
+            p_to_staff_id: input.toStaffId,
+            p_note: input.note,
+            p_withdraw: input.withdraw ?? false,
+          })
+          .single<RotaShiftRow>(),
+      ),
+    );
+  }
+
+  async resolveShiftSwap(input: ShiftSwapResolution): Promise<RotaShift> {
+    return toRotaShift(
+      await this.run(
+        this.db
+          .rpc("resolve_shift_swap", {
+            p_restaurant_id: this.restaurantId,
+            p_shift_id: input.shiftId,
+            p_approve: input.approve,
+            p_to_staff_id: input.toStaffId ?? null,
+          })
+          .single<RotaShiftRow>(),
+      ),
+    );
   }
 
   // ─── Dispositivos y QR ─────────────────────────────────────────────────────

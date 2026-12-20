@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, Copy, X } from "lucide-react";
 import { SHIFT_SLOTS, addDays, parseLocalDate, rotaGrid, toLocalDate, weekDays, weekStart, type LocalDate, type RotaShift, type ShiftSlot, type Staff } from "../../domain";
 import { repoErrorMessage, useRepoQuery, useRepository } from "../../repositories/react";
+import { SwapRequests } from "./SwapRequests";
 import { ROLE_LABEL, bigBtn, card } from "./ui";
 
 export const SLOT_TONE: Record<ShiftSlot, string> = {
@@ -64,6 +65,7 @@ export function RotaTab({ staff, onToast }: { staff: Staff[]; onToast: (msg: str
 
   return (
     <div className="space-y-4">
+      <SwapRequests staff={staff} onToast={onToast} />
       <div className={`${card} flex flex-wrap items-center gap-2`}>
         <button type="button" className={bigBtn()} onClick={() => setMonday(addDays(monday, -7))} aria-label="Semana anterior">
           <ChevronLeft className="h-5 w-5" />
@@ -129,8 +131,13 @@ export function RotaTab({ staff, onToast }: { staff: Staff[]; onToast: (msg: str
                           <span className="text-lg text-slate-300 dark:text-slate-600">+</span>
                         ) : (
                           list.map((s) => (
-                            <span key={s.id} className={`flex h-8 min-w-8 items-center justify-center rounded-lg px-1.5 text-sm font-extrabold ${SLOT_TONE[s.slot]}`}>
+                            <span
+                              key={s.id}
+                              className={`flex h-8 min-w-8 items-center justify-center rounded-lg px-1.5 text-sm font-extrabold ${SLOT_TONE[s.slot]} ${s.swap ? "ring-2 ring-amber-500 ring-offset-1" : ""}`}
+                              title={s.swap ? "Ha pedido cambio" : undefined}
+                            >
                               {SHIFT_SLOTS.find((x) => x.id === s.slot)?.short}
+                              {s.swap && " ⇄"}
                             </span>
                           ))
                         )}

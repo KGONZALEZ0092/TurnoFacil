@@ -100,6 +100,9 @@ function demoRotaAndHistory(now: number): { rota: RotaShift[]; history: TimeEntr
       );
     }
   }
+  // Ejemplo de cambio pedido: Carlos pide cambiar su próximo turno (a partir de pasado mañana) con Marta.
+  const next = rota.find((r) => r.staffId === "s1" && r.date >= addDays(today, 2));
+  if (next) next.swap = { toStaffId: "s3", note: "Tengo médico", requestedAt: new Date(now - 3 * 3_600_000).toISOString() };
   return { rota, history };
 }
 

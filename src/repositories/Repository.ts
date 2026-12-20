@@ -32,7 +32,7 @@ import type {
   Zone,
 } from "../domain/types";
 import type { MenuItemInput } from "../domain/menu";
-import type { LocalDate, RotaShift, RotaShiftInput } from "../domain/rota";
+import type { LocalDate, RotaShift, RotaShiftInput, ShiftSwapRequest, ShiftSwapResolution } from "../domain/rota";
 import type { SessionCorrection } from "../domain/timeReport";
 
 /**
@@ -130,6 +130,10 @@ export interface Repository {
   /** Asigna (o cambia) un turno. No admite dos turnos iguales de la misma persona el mismo día. */
   upsertRotaShift(input: RotaShiftInput): Promise<RotaShift>;
   deleteRotaShift(shiftId: Id): Promise<void>;
+  /** Pedir (o retirar) un cambio de turno propio, identificándose con PIN (kiosco). */
+  requestShiftSwap(input: ShiftSwapRequest): Promise<RotaShift>;
+  /** Solo gerente: aprobar (el turno pasa a otra persona) o rechazar un cambio pedido. */
+  resolveShiftSwap(input: ShiftSwapResolution): Promise<RotaShift>;
 
   // Dispositivos y QR de vinculación (gestión: solo gerente)
   listDevices(): Promise<BoundDevice[]>;

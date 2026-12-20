@@ -1,7 +1,17 @@
 import { computeSettlement, linesSubtotal, summarizePayments } from "../../domain/checkout";
 import { isServiceable, normalizeElement } from "../../domain/floor";
 import { distributeTips } from "../../domain/tips";
-import { buildRotaShift, validateRotaShiftInput, type LocalDate, type RotaShift, type RotaShiftInput } from "../../domain/rota";
+import {
+  buildRotaShift,
+  validateRotaShiftInput,
+  validateSwapApproval,
+  validateSwapRequest,
+  type LocalDate,
+  type RotaShift,
+  type RotaShiftInput,
+  type ShiftSwapRequest,
+  type ShiftSwapResolution,
+} from "../../domain/rota";
 import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { ALLOWED_CLOCK_ACTIONS, clockStateOf, workedHoursByStaff } from "../../domain/timeTracking";
 import { buildWorkSessions, sessionIdOf, validateSessionCorrection, type SessionCorrection } from "../../domain/timeReport";
@@ -685,6 +695,8 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
     if (input.id) {
       const i = this.state.rota.findIndex((s) => s.id === input.id);
       if (i < 0) throw new RepositoryError("not_found", "Turno no encontrado");
+      // La solicitud de cambio sigue en pie mientras el turno sea de la misma persona.
+      if (this.state.rota[i].staffId === shift.staffId) shift.swap = this.state.rota[i].swap ?? null;
       this.state.rota[i] = shift;
     } else {
       this.state.rota.push(shift);
@@ -696,6 +708,44 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
   async deleteRotaShift(shiftId: Id): Promise<void> {
     this.state.rota = this.state.rota.filter((s) => s.id !== shiftId);
     this.emit("rota");
+  }
+
+  async requestShiftSwap(input: ShiftSwapRequest): Promise<RotaShift> {
+    const staff = await this.verifyPin(input.pin);
+    if (!staff) throw new RepositoryError("forbidden", "PIN no válido");
+    const shift = this.state.rota.find((s) => s.id === input.shiftId);
+    if (!shift) throw new RepositoryError("not_found", "Turno no encontrado");
+    if (input.withdraw) {
+      if (shift.staffId !== staff.id) throw new RepositoryError("forbidden", "Ese turno no es tuyo");
+      shift.swap = null;
+    } else {
+      if (input.toStaffId && !this.state.staff.some((s) => s.id === input.toStaffId && s.active)) {
+        throw new RepositoryError("not_found", "Empleado no encontrado");
+      }
+      const error = validateSwapRequest(shift, staff.id, input.toStaffId, input.note, this.now());
+      if (error) throw new RepositoryError(shift.staffId !== staff.id ? "forbidden" : "invalid", error);
+      shift.swap = { toStaffId: input.toStaffId, note: input.note.trim(), requestedAt: new Date(this.now()).toISOString() };
+    }
+    this.emit("rota");
+    return clone(shift);
+  }
+
+  async resolveShiftSwap(input: ShiftSwapResolution): Promise<RotaShift> {
+    const shift = this.state.rota.find((s) => s.id === input.shiftId);
+    if (!shift) throw new RepositoryError("not_found", "Turno no encontrado");
+    if (input.approve) {
+      if (input.toStaffId && !this.state.staff.some((s) => s.id === input.toStaffId && s.active)) {
+        throw new RepositoryError("not_found", "Empleado no encontrado");
+      }
+      const error = validateSwapApproval(shift, input.toStaffId, this.state.rota);
+      if (error) throw new RepositoryError(error.includes("ya tiene") ? "conflict" : "invalid", error);
+      shift.staffId = input.toStaffId!;
+    } else if (!shift.swap) {
+      throw new RepositoryError("invalid", "Ese turno no tiene ningún cambio pedido");
+    }
+    shift.swap = null;
+    this.emit("rota");
+    return clone(shift);
   }
 
   // ─── Dispositivos y QR ─────────────────────────────────────────────────────

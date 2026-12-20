@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Staff } from "../../domain";
+import { addDays, toLocalDate, type RotaShift, type Staff } from "../../domain";
 import { useRepoQuery } from "../../repositories/react";
 import { NowTab } from "./NowTab";
 import { RotaTab } from "./RotaTab";
@@ -20,6 +20,9 @@ const TABS: { id: Tab; label: string }[] = [
 export function TeamPanel({ onToast, onOpenKiosk }: { onToast: (msg: string) => void; onOpenKiosk: () => void }) {
   const [tab, setTab] = useState<Tab>("now");
   const { data: staff } = useRepoQuery(["staff"], (r) => r.listStaff(), [] as Staff[]);
+  const today = toLocalDate(new Date());
+  const { data: upcoming } = useRepoQuery(["rota"], (r) => r.listRotaShifts({ from: today, to: addDays(today, 60) }), [] as RotaShift[], [today]);
+  const swaps = upcoming.filter((s) => s.swap).length;
 
   return (
     <div className="space-y-4">
@@ -28,6 +31,11 @@ export function TeamPanel({ onToast, onOpenKiosk }: { onToast: (msg: string) => 
           {TABS.map((t) => (
             <button key={t.id} type="button" role="tab" aria-selected={tab === t.id} className={tabBtn(tab === t.id)} onClick={() => setTab(t.id)}>
               {t.label}
+              {t.id === "rota" && swaps > 0 && (
+                <span className="ml-1.5 rounded-full bg-amber-500 px-2 py-0.5 text-xs font-black text-slate-950" aria-label={`${swaps} cambios pedidos`}>
+                  {swaps}
+                </span>
+              )}
             </button>
           ))}
         </div>

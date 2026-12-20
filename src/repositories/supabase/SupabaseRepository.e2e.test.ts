@@ -137,6 +137,15 @@ describe.skipIf(!URL_ || !SECRET)("SupabaseRepository contra el esquema real (Po
     expect((await phone.listRotaShifts({ from: "2027-01-04", to: "2027-01-10" })).map((s) => s.id)).toEqual([shift.id]);
     await expect(phone.upsertRotaShift({ staffId: carlos.id, date: "2027-01-05", slot: "morning" })).rejects.toBeInstanceOf(RepositoryError);
 
+    // Cambio de turno: Carlos lo pide con su PIN; el gerente lo aprueba y el turno pasa al dueño.
+    const boss = (await owner.listStaff()).find((s) => s.role === "owner")!;
+    await expect(phone.requestShiftSwap({ pin: "0000", shiftId: shift.id, toStaffId: boss.id, note: "" })).rejects.toThrow(/PIN no válido/);
+    const asked = await phone.requestShiftSwap({ pin: "4821", shiftId: shift.id, toStaffId: boss.id, note: "Boda de mi prima" });
+    expect(asked.swap).toMatchObject({ toStaffId: boss.id, note: "Boda de mi prima" });
+    await expect(phone.resolveShiftSwap({ shiftId: shift.id, approve: true, toStaffId: boss.id })).rejects.toThrow(/Solo el gerente/);
+    const moved = await owner.resolveShiftSwap({ shiftId: shift.id, approve: true, toStaffId: boss.id });
+    expect(moved).toMatchObject({ staffId: boss.id, swap: null, date: "2027-01-04", slot: "night" });
+
     // El camarero no edita el plano ni cierra caja.
     await expect(phone.deleteFloorElement(m2.id)).rejects.toBeInstanceOf(RepositoryError);
     await expect(phone.closeShift("equal")).rejects.toThrow(/Solo el gerente/);

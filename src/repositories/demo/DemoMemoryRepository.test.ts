@@ -433,6 +433,47 @@ describe("DemoMemoryRepository · histórico de pedidos", () => {
   });
 });
 
+describe("DemoMemoryRepository · cambios de turno", () => {
+  it("se pide con PIN, el gerente lo aprueba y el turno cambia de persona", async () => {
+    const repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => NOW });
+    const all = await repo.listRotaShifts({ from: "2000-01-01", to: "2100-01-01" });
+    // La demo trae una solicitud de Carlos a Marta.
+    const seeded = all.find((s) => s.swap);
+    expect(seeded).toMatchObject({ staffId: "s1", swap: { toStaffId: "s3", note: "Tengo médico" } });
+    const future = all.filter((s) => s.staffId === "s1" && Date.parse(s.startsAt) > NOW && !s.swap);
+    const target = future.find((s) => !all.some((o) => o.staffId === "s2" && o.date === s.date && o.slot === s.slot))!;
+    const past = all.find((s) => s.staffId === "s1" && Date.parse(s.startsAt) < NOW)!;
+
+    await expect(repo.requestShiftSwap({ pin: "0000", shiftId: target.id, toStaffId: null, note: "" })).rejects.toMatchObject({ code: "forbidden" });
+    await expect(repo.requestShiftSwap({ pin: "2345", shiftId: target.id, toStaffId: null, note: "" })).rejects.toMatchObject({ code: "forbidden" });
+    await expect(repo.requestShiftSwap({ pin: "1234", shiftId: past.id, toStaffId: null, note: "" })).rejects.toMatchObject({ code: "invalid" });
+    const asked = await repo.requestShiftSwap({ pin: "1234", shiftId: target.id, toStaffId: null, note: " Examen " });
+    expect(asked.swap).toMatchObject({ toStaffId: null, note: "Examen" });
+
+    await expect(repo.resolveShiftSwap({ shiftId: target.id, approve: true })).rejects.toMatchObject({ code: "invalid" });
+    const moved = await repo.resolveShiftSwap({ shiftId: target.id, approve: true, toStaffId: "s2" });
+    expect(moved).toMatchObject({ staffId: "s2", swap: null });
+    await expect(repo.resolveShiftSwap({ shiftId: target.id, approve: false })).rejects.toMatchObject({ code: "invalid" });
+
+    // Rechazar deja el turno como estaba; retirar también.
+    const rejected = await repo.resolveShiftSwap({ shiftId: seeded!.id, approve: false });
+    expect(rejected).toMatchObject({ staffId: "s1", swap: null });
+    await repo.requestShiftSwap({ pin: "1234", shiftId: seeded!.id, toStaffId: "s3", note: "" });
+    expect((await repo.requestShiftSwap({ pin: "1234", shiftId: seeded!.id, toStaffId: null, note: "", withdraw: true })).swap).toBeNull();
+  });
+
+  it("no aprueba si el compañero ya tiene ese turno ese día", async () => {
+    const repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => NOW });
+    const all = await repo.listRotaShifts({ from: "2000-01-01", to: "2100-01-01" });
+    const clash = all.find(
+      (s) => s.staffId === "s1" && Date.parse(s.startsAt) > NOW && all.some((o) => o.staffId !== "s1" && o.date === s.date && o.slot === s.slot),
+    )!;
+    const other = all.find((o) => o.staffId !== "s1" && o.date === clash.date && o.slot === clash.slot)!;
+    await repo.requestShiftSwap({ pin: "1234", shiftId: clash.id, toStaffId: other.staffId, note: "" });
+    await expect(repo.resolveShiftSwap({ shiftId: clash.id, approve: true, toStaffId: other.staffId })).rejects.toMatchObject({ code: "conflict" });
+  });
+});
+
 describe("DemoMemoryRepository · kiosco y correcciones", () => {
   it("el kiosco ficha con PIN y rechaza un PIN incorrecto", async () => {
     const repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => NOW });

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Delete, LogOut } from "lucide-react";
+import { CalendarDays, Delete, LogOut } from "lucide-react";
+import { KioskShifts } from "./KioskShifts";
 import { ALLOWED_CLOCK_ACTIONS, clockStateOf, type ClockAction, type ClockState, type Staff } from "../../domain";
 import { repoErrorMessage, useRepository } from "../../repositories/react";
 import { CLOCK_ACTION_LABEL, hhmm } from "./ui";
@@ -15,10 +16,13 @@ const STATE_TEXT: Record<ClockState, string> = { out: "Ahora mismo: fuera", work
 /** Sin tocar nada, el kiosco vuelve a pedir PIN (nadie se queda «identificado» en la tablet). */
 const IDLE_MS = 20_000;
 const DONE_MS = 4_000;
+/** Mirando los turnos o pidiendo un cambio se da más margen. */
+const SHIFTS_IDLE_MS = 60_000;
 
 type Phase =
   | { kind: "pin" }
   | { kind: "choose"; staff: Pick<Staff, "id" | "fullName">; state: ClockState }
+  | { kind: "shifts"; staff: Pick<Staff, "id" | "fullName">; state: ClockState }
   | { kind: "done"; text: string };
 
 /**
@@ -112,7 +116,8 @@ export function KioskScreen({ restaurantName, onExit }: { restaurantName: string
         </button>
       </header>
 
-      <main className="flex flex-1 flex-col items-center justify-center gap-6 p-4">
+      <main className="flex flex-1 flex-col overflow-y-auto p-4">
+        <div className="my-auto flex w-full flex-col items-center gap-6">
         {phase.kind === "pin" && (
           <>
             <p className="text-2xl font-extrabold">Teclea tu PIN para fichar</p>
@@ -163,10 +168,38 @@ export function KioskScreen({ restaurantName, onExit }: { restaurantName: string
                 {ACTION_TEXT[a]}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => {
+                setError(null);
+                setPhase({ kind: "shifts", staff: phase.staff, state: phase.state });
+                arm(SHIFTS_IDLE_MS);
+              }}
+              className="inline-flex min-h-14 w-full items-center justify-center gap-2 rounded-3xl bg-white text-lg font-bold shadow-sm dark:bg-slate-800"
+            >
+              <CalendarDays className="h-5 w-5" /> Mis turnos y cambios
+            </button>
             <button type="button" onClick={reset} className="min-h-14 w-full rounded-3xl border-2 border-slate-300 text-lg font-bold dark:border-slate-700">
               No soy yo
             </button>
           </div>
+        )}
+
+        {phase.kind === "shifts" && (
+          <KioskShifts
+            pin={pin}
+            staff={phase.staff}
+            onBack={() => {
+              setPhase({ kind: "choose", staff: phase.staff, state: phase.state });
+              arm(IDLE_MS);
+            }}
+            onDone={(text) => {
+              setPin("");
+              setPhase({ kind: "done", text });
+              arm(DONE_MS);
+            }}
+            onActivity={() => arm(SHIFTS_IDLE_MS)}
+          />
         )}
 
         {phase.kind === "done" && (
@@ -178,6 +211,7 @@ export function KioskScreen({ restaurantName, onExit }: { restaurantName: string
             </button>
           </div>
         )}
+        </div>
       </main>
     </div>
   );

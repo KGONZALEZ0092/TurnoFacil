@@ -225,8 +225,12 @@ export interface RotaShiftRow {
   starts_at: string;
   ends_at: string;
   zone_id: string | null;
+  swap_requested: boolean;
+  swap_to_staff_id: string | null;
+  swap_note: string | null;
+  swap_requested_at: string | null;
 }
-export const ROTA_COLUMNS = "id, staff_id, starts_at, ends_at, zone_id";
+export const ROTA_COLUMNS = "id, staff_id, starts_at, ends_at, zone_id, swap_requested, swap_to_staff_id, swap_note, swap_requested_at";
 export const toRotaShift = (r: RotaShiftRow): RotaShift => ({
   id: r.id,
   staffId: r.staff_id,
@@ -235,6 +239,9 @@ export const toRotaShift = (r: RotaShiftRow): RotaShift => ({
   startsAt: r.starts_at,
   endsAt: r.ends_at,
   zoneId: r.zone_id,
+  swap: r.swap_requested
+    ? { toStaffId: r.swap_to_staff_id, note: r.swap_note ?? "", requestedAt: r.swap_requested_at ?? r.starts_at }
+    : null,
 });
 
 /** Tabla `staff_members` (sin `pin_hash`, que nunca sale del servidor). */
