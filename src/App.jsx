@@ -101,6 +101,13 @@ const STATUS_META = {
   cleaning: { label: "Limpieza", bg: "bg-rose-50 border-rose-300 text-rose-900 dark:bg-rose-950/40 dark:border-rose-700 dark:text-rose-200" },
 };
 
+/** Ruta dentro de la app, sin la base de despliegue (p. ej. /TurnoFacil/vincular → /vincular). */
+function appPath(pathname) {
+  const base = import.meta.env.BASE_URL.replace(/\/+$/, "");
+  const rest = base && pathname.startsWith(base) ? pathname.slice(base.length) : pathname;
+  return "/" + rest.replace(/^\/+|\/+$/g, "");
+}
+
 function TurnoFacilLogo({ size = 32, className = "" }) {
   return (
     <svg
@@ -288,7 +295,7 @@ export default function App() {
   const [bindToken, setBindToken] = useState(() => {
     try {
       const url = new URL(window.location.href);
-      return url.pathname.replace(/\/+$/, "") === "/vincular" ? url.searchParams.get("token") ?? "" : null;
+      return appPath(url.pathname) === "/vincular" ? url.searchParams.get("token") ?? "" : null;
     } catch {
       return null;
     }
@@ -333,7 +340,7 @@ export default function App() {
   }, [approvedDevice?.id]);
 
   const clearBindUrl = useCallback(() => {
-    if (window.location.pathname.startsWith("/vincular")) window.history.replaceState(null, "", "/");
+    if (appPath(window.location.pathname) === "/vincular") window.history.replaceState(null, "", import.meta.env.BASE_URL);
   }, []);
 
   // Plano y zonas
