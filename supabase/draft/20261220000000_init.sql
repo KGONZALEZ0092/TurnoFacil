@@ -32,10 +32,36 @@ create table public.memberships (
 );
 create index memberships_user_idx on public.memberships (user_id);
 
+-- Enlaces/QR de vinculación.
+--   printed   : QR para imprimir (barra, cocina). No caduca; uno activo por rol; el gerente
+--               puede volver a verlo (printed_token) y renovarlo, invalidando el papel anterior.
+--   temporary : enlace para enviar por mensaje. Caduca y solo se guarda su hash.
+create table public.device_links (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  label text not null check (length(btrim(label)) > 0),
+  role text not null check (role in ('waiter', 'kitchen')),
+  kind text not null default 'temporary' check (kind in ('printed', 'temporary')),
+  token_hash text not null unique,
+  -- Solo en QR impresos, para reimprimir. Nunca se concede SELECT sobre esta columna.
+  printed_token text,
+  expires_at timestamptz,
+  revoked_at timestamptz,
+  used_at timestamptz,
+  created_by uuid references auth.users (id) on delete set null,
+  created_at timestamptz not null default now(),
+  check ((kind = 'printed') = (expires_at is null)),
+  check ((kind = 'printed') = (printed_token is not null))
+);
+create index device_links_restaurant_idx on public.device_links (restaurant_id);
+create unique index device_links_one_printed_per_role
+  on public.device_links (restaurant_id, role) where kind = 'printed' and revoked_at is null;
+
 create table public.bound_devices (
   id uuid primary key default gen_random_uuid(),
   restaurant_id uuid not null references public.restaurants (id) on delete cascade,
   auth_user_id uuid not null unique references auth.users (id) on delete cascade,
+  device_link_id uuid references public.device_links (id) on delete set null,
   label text not null check (length(btrim(label)) > 0),
   role text not null check (role in ('waiter', 'kitchen')),
   created_at timestamptz not null default now(),
@@ -46,19 +72,6 @@ create table public.bound_devices (
 );
 create index bound_devices_restaurant_idx on public.bound_devices (restaurant_id);
 
-create table public.device_links (
-  id uuid primary key default gen_random_uuid(),
-  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
-  label text not null check (length(btrim(label)) > 0),
-  role text not null check (role in ('waiter', 'kitchen')),
-  token_hash text not null unique,
-  expires_at timestamptz not null,
-  revoked_at timestamptz,
-  used_at timestamptz,
-  created_by uuid references auth.users (id) on delete set null,
-  created_at timestamptz not null default now()
-);
-create index device_links_restaurant_idx on public.device_links (restaurant_id);
 
 create table public.zones (
   id uuid primary key default gen_random_uuid(),
@@ -382,7 +395,7 @@ create policy restaurants_update on public.restaurants for update to authenticat
 create policy memberships_select on public.memberships for select to authenticated
   using (user_id = auth.uid() or public.tf_is_manager(restaurant_id));
 
--- dispositivos (altas solo vía RPC redeem_device_link / create_device_link)
+-- dispositivos (altas solo vía RPC redeem_device_link / rotate_printed_link / create_temporary_link)
 create policy bound_devices_select on public.bound_devices for select to authenticated
   using (public.tf_is_manager(restaurant_id) or auth_user_id = auth.uid());
 create policy bound_devices_update on public.bound_devices for update to authenticated
@@ -439,7 +452,7 @@ grant select (id, restaurant_id, full_name, role, weight, active, created_at) on
 grant insert (restaurant_id, full_name, role, weight, active) on public.staff to authenticated;
 grant update (full_name, role, weight, active) on public.staff to authenticated;
 revoke select on public.device_links from authenticated;
-grant select (id, restaurant_id, label, role, expires_at, revoked_at, used_at, created_by, created_at) on public.device_links to authenticated;
+grant select (id, restaurant_id, label, role, kind, expires_at, revoked_at, used_at, created_by, created_at) on public.device_links to authenticated;
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- RPC
@@ -698,8 +711,8 @@ begin
 end;
 $$;
 
--- El gerente genera un enlace/QR de vinculación. El token solo se devuelve aquí; en BD queda su hash.
-create function public.create_device_link(p_restaurant_id uuid, p_role text, p_label text, p_ttl_minutes integer)
+-- Enlace temporal (para enviar por mensaje). El token solo se devuelve aquí; en BD queda su hash.
+create function public.create_temporary_link(p_restaurant_id uuid, p_role text, p_label text, p_ttl_minutes integer)
 returns table (id uuid, token text, expires_at timestamptz)
 language plpgsql
 security definer
@@ -711,14 +724,110 @@ begin
   if not public.tf_is_manager(p_restaurant_id) then
     raise exception 'Solo el gerente puede crear enlaces de vinculación' using errcode = '42501';
   end if;
-  if p_ttl_minutes is null or p_ttl_minutes < 1 or p_ttl_minutes > 60 * 24 * 30 then
-    raise exception 'Caducidad no válida (1 minuto – 30 días)' using errcode = '22023';
+  if p_ttl_minutes is null or p_ttl_minutes < 1 or p_ttl_minutes > 60 * 24 * 7 then
+    raise exception 'Un enlace temporal dura entre 1 minuto y 7 días' using errcode = '22023';
   end if;
   return query
-    insert into public.device_links (restaurant_id, role, label, token_hash, expires_at, created_by)
-    values (p_restaurant_id, p_role, p_label, encode(extensions.digest(v_token, 'sha256'), 'hex'),
+    insert into public.device_links (restaurant_id, role, label, kind, token_hash, expires_at, created_by)
+    values (p_restaurant_id, p_role, p_label, 'temporary', encode(extensions.digest(v_token, 'sha256'), 'hex'),
             now() + make_interval(mins => p_ttl_minutes), auth.uid())
     returning device_links.id, v_token, device_links.expires_at;
+end;
+$$;
+
+-- Revoca los dispositivos activos vinculados con esos enlaces y devuelve sus ids.
+create function public.tf_revoke_devices_of_links(p_link_ids uuid[])
+returns uuid[]
+language sql
+security definer
+set search_path = ''
+as $$
+  with revoked as (
+    update public.bound_devices set revoked_at = now()
+     where device_link_id = any (p_link_ids) and revoked_at is null
+    returning id
+  )
+  select coalesce(array_agg(id), '{}') from revoked;
+$$;
+
+-- Renueva el QR impreso de un rol: invalida el anterior y, si se pide, desconecta
+-- los dispositivos que entraron con QR impresos anteriores. Todo en una transacción.
+create function public.rotate_printed_link(p_restaurant_id uuid, p_role text, p_revoke_devices boolean)
+returns table (id uuid, token text, created_at timestamptz, revoked_link_ids uuid[], revoked_device_ids uuid[])
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_token text := encode(extensions.gen_random_bytes(18), 'hex');
+  v_previous uuid[];
+  v_revoked_links uuid[];
+  v_revoked_devices uuid[] := '{}';
+begin
+  if not public.tf_is_manager(p_restaurant_id) then
+    raise exception 'Solo el gerente puede renovar los QR' using errcode = '42501';
+  end if;
+  if p_role not in ('waiter', 'kitchen') then
+    raise exception 'Rol no válido' using errcode = '22023';
+  end if;
+  select coalesce(array_agg(l.id), '{}') into v_previous
+    from public.device_links l
+   where l.restaurant_id = p_restaurant_id and l.role = p_role and l.kind = 'printed';
+  with r as (
+    update public.device_links l set revoked_at = now()
+     where l.id = any (v_previous) and l.revoked_at is null
+    returning l.id
+  )
+  select coalesce(array_agg(r.id), '{}') into v_revoked_links from r;
+  if p_revoke_devices then
+    v_revoked_devices := public.tf_revoke_devices_of_links(v_previous);
+  end if;
+  return query
+    insert into public.device_links (restaurant_id, role, label, kind, token_hash, printed_token, created_by)
+    values (p_restaurant_id, p_role, case p_role when 'kitchen' then 'QR Cocina / Barra' else 'QR Sala' end,
+            'printed', encode(extensions.digest(v_token, 'sha256'), 'hex'), v_token, auth.uid())
+    returning device_links.id, v_token, device_links.created_at, v_revoked_links, v_revoked_devices;
+end;
+$$;
+
+-- QR impreso activo de un rol, con su token para mostrarlo/reimprimirlo. Solo gerente.
+create function public.get_printed_link(p_restaurant_id uuid, p_role text)
+returns table (id uuid, label text, token text, created_at timestamptz, used_at timestamptz)
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+begin
+  if not public.tf_is_manager(p_restaurant_id) then
+    raise exception 'Solo el gerente puede ver los QR' using errcode = '42501';
+  end if;
+  return query
+    select l.id, l.label, l.printed_token, l.created_at, l.used_at
+      from public.device_links l
+     where l.restaurant_id = p_restaurant_id and l.role = p_role and l.kind = 'printed' and l.revoked_at is null;
+end;
+$$;
+
+-- Revoca un enlace/QR y, opcionalmente, los dispositivos que entraron con él.
+create function public.revoke_device_link(p_link_id uuid, p_revoke_devices boolean default false)
+returns uuid[]
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_restaurant_id uuid;
+begin
+  select restaurant_id into v_restaurant_id from public.device_links where id = p_link_id;
+  if v_restaurant_id is null or not public.tf_is_manager(v_restaurant_id) then
+    raise exception 'Enlace no encontrado' using errcode = 'P0002';
+  end if;
+  update public.device_links set revoked_at = coalesce(revoked_at, now()) where id = p_link_id;
+  if p_revoke_devices then
+    return public.tf_revoke_devices_of_links(array[p_link_id]);
+  end if;
+  return '{}';
 end;
 $$;
 
@@ -739,17 +848,21 @@ begin
   select * into v_link from public.device_links
    where token_hash = encode(extensions.digest(p_token, 'sha256'), 'hex')
    for update;
-  if v_link.id is null or v_link.revoked_at is not null or v_link.expires_at <= now() then
-    raise exception 'Enlace no válido, caducado o revocado' using errcode = '42501';
+  if v_link.id is null or v_link.revoked_at is not null then
+    raise exception 'Este QR ya no es válido. Pide al gerente el QR nuevo.' using errcode = '42501';
+  end if;
+  if v_link.expires_at is not null and v_link.expires_at <= now() then
+    raise exception 'Este enlace ha caducado. Pide al gerente uno nuevo.' using errcode = '42501';
   end if;
   if exists (select 1 from public.memberships where user_id = auth.uid()) then
     raise exception 'Esta sesión es de un gerente: usa un dispositivo sin sesión iniciada' using errcode = '42501';
   end if;
 
-  insert into public.bound_devices (restaurant_id, auth_user_id, label, role, last_seen_at)
-  values (v_link.restaurant_id, auth.uid(), coalesce(nullif(btrim(p_label), ''), v_link.label), v_link.role, now())
+  insert into public.bound_devices (restaurant_id, auth_user_id, device_link_id, label, role, last_seen_at)
+  values (v_link.restaurant_id, auth.uid(), v_link.id, coalesce(nullif(btrim(p_label), ''), v_link.label), v_link.role, now())
   on conflict (auth_user_id) do update
     set restaurant_id = excluded.restaurant_id,
+        device_link_id = excluded.device_link_id,
         label = excluded.label,
         role = excluded.role,
         revoked_at = null,
@@ -778,6 +891,8 @@ $$;
 -- Ninguna RPC es para usuarios sin sesión.
 revoke execute on all functions in schema public from public, anon;
 grant execute on all functions in schema public to authenticated;
+-- Funciones internas: solo se usan desde otras funciones security definer.
+revoke execute on function public.tf_revoke_devices_of_links(uuid[]) from authenticated;
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Realtime

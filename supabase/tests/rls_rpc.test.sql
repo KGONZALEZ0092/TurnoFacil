@@ -7,7 +7,9 @@
 insert into auth.users (id, is_anonymous) values
   ('00000000-0000-0000-0000-00000000000a', false),
   ('00000000-0000-0000-0000-00000000000b', false),
-  ('00000000-0000-0000-0000-00000000000d', true);
+  ('00000000-0000-0000-0000-00000000000d', true),
+  ('00000000-0000-0000-0000-00000000000e', true),
+  ('00000000-0000-0000-0000-00000000000f', true);
 
 create function pg_temp.expect_error(p_sql text, p_like text) returns void language plpgsql as $$
 begin
@@ -48,9 +50,13 @@ select pg_temp.expect_error($$ select public.set_staff_pin(current_setting('tf.m
 select public.set_staff_pin(current_setting('tf.marta')::uuid, '5678');
 select pg_temp.check((select role from public.tf_my_restaurants()) = 'owner', 'el creador del local es owner');
 
-select set_config('tf.token', (select token from public.create_device_link(current_setting('tf.rid')::uuid, 'waiter', 'Móvil sala', 60)), false);
-select pg_temp.check((select count(*) = 1 from public.device_links), 'el gerente ve su enlace de vinculación');
+select set_config('tf.token', (select token from public.rotate_printed_link(current_setting('tf.rid')::uuid, 'waiter', false)), false);
+select pg_temp.check((select count(*) = 1 from public.device_links where kind = 'printed' and expires_at is null), 'el gerente crea el QR impreso de sala (sin caducidad)');
+select pg_temp.check((select token from public.get_printed_link(current_setting('tf.rid')::uuid, 'waiter')) = current_setting('tf.token'), 'el gerente puede volver a ver el QR impreso para reimprimirlo');
 select pg_temp.expect_error($$ select token_hash from public.device_links $$, '%permission denied%');
+select pg_temp.expect_error($$ select printed_token from public.device_links $$, '%permission denied%');
+select pg_temp.expect_error($$ select * from public.create_temporary_link(current_setting('tf.rid')::uuid, 'waiter', 'x', 60 * 24 * 8) $$, '%entre 1 minuto y 7 días%');
+select pg_temp.expect_error($$ select public.tf_revoke_devices_of_links('{}') $$, '%permission denied%');
 
 -- ── Gerente B no ve nada del local A ────────────────────────────────────────
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000b"}', false);
@@ -68,7 +74,7 @@ select pg_temp.expect_error($$ insert into public.floor_elements (restaurant_id,
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
 select pg_temp.check((select count(*) = 0 from public.floor_elements), 'un móvil sin vincular no ve nada');
 select pg_temp.expect_error($$ select public.create_restaurant('Pirata') $$, '%cuenta de gerente%');
-select pg_temp.expect_error($$ select public.redeem_device_link('token-falso') $$, '%no válido%');
+select pg_temp.expect_error($$ select public.redeem_device_link('token-falso') $$, '%ya no es válido%');
 select public.redeem_device_link(current_setting('tf.token'), 'Móvil de Carlos');
 select pg_temp.check((select role from public.tf_my_restaurants()) = 'waiter', 'el móvil queda vinculado como camarero');
 select pg_temp.check((select status from public.floor_elements where id = current_setting('tf.m1')::uuid) = 'free', 'B no pudo cambiar el estado de la mesa de A');
@@ -85,7 +91,10 @@ select pg_temp.check((select status from public.floor_elements where id = curren
 select pg_temp.expect_error($$ update public.floor_elements set x_pct = 50 where id = current_setting('tf.m1')::uuid $$, '%Solo el gerente puede editar el plano%');
 delete from public.floor_elements where id = current_setting('tf.m1')::uuid;
 select pg_temp.check((select count(*) = 1 from public.floor_elements), 'el camarero no puede borrar mesas');
-select pg_temp.expect_error($$ select * from public.create_device_link(current_setting('tf.rid')::uuid, 'waiter', 'x', 60) $$, '%Solo el gerente%');
+select pg_temp.expect_error($$ select * from public.create_temporary_link(current_setting('tf.rid')::uuid, 'waiter', 'x', 60) $$, '%Solo el gerente%');
+select pg_temp.expect_error($$ select * from public.rotate_printed_link(current_setting('tf.rid')::uuid, 'waiter', true) $$, '%Solo el gerente%');
+select pg_temp.expect_error($$ select * from public.get_printed_link(current_setting('tf.rid')::uuid, 'waiter') $$, '%Solo el gerente%');
+select pg_temp.check((select device_link_id is not null from public.bound_devices), 'el dispositivo recuerda con qué QR se vinculó');
 select pg_temp.check((select count(*) = 0 from public.device_links), 'el camarero no ve los enlaces de vinculación');
 
 -- Comanda: 2 cañas + 1 bravas = 1270
@@ -149,10 +158,34 @@ select pg_temp.expect_error($$ insert into public.menu_items (restaurant_id, nam
 delete from public.floor_elements where id = current_setting('tf.m1')::uuid;
 select pg_temp.check(not exists (select 1 from public.floor_elements where id = current_setting('tf.m1')::uuid), 'el gerente borra una mesa sin comanda abierta');
 
--- Revocar el dispositivo le quita el acceso
-update public.bound_devices set revoked_at = now();
+-- ── Renovación de QR y revocación ───────────────────────────────────────────
+-- Renovar SIN desconectar: el papel viejo deja de valer, el móvil sigue funcionando.
+select set_config('tf.token2', (select token from public.rotate_printed_link(current_setting('tf.rid')::uuid, 'waiter', false)), false);
+select pg_temp.check((select count(*) = 1 from public.device_links where kind = 'printed' and role = 'waiter' and revoked_at is null), 'solo hay un QR impreso activo por rol');
+select pg_temp.check((select count(*) = 1 from public.bound_devices where revoked_at is null), 'renovar sin desconectar mantiene los móviles vinculados');
+
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000e","is_anonymous":true}', false);
+select pg_temp.expect_error($$ select public.redeem_device_link(current_setting('tf.token')) $$, '%ya no es válido%');
+select public.redeem_device_link(current_setting('tf.token2'), 'Móvil de Lucía');
+select pg_temp.check((select role from public.tf_my_restaurants()) = 'waiter', 'el QR nuevo vincula');
+
+-- Enlace temporal caducado
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+select set_config('tf.tmp', (select token from public.create_temporary_link(current_setting('tf.rid')::uuid, 'kitchen', 'Tablet nueva', 30)), false);
+update public.device_links set expires_at = now() - interval '1 minute' where kind = 'temporary';
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000f","is_anonymous":true}', false);
+select pg_temp.expect_error($$ select public.redeem_device_link(current_setting('tf.tmp')) $$, '%caducado%');
+
+-- Renovar Y desconectar: caen los móviles que entraron con cualquier QR impreso anterior de sala.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+select pg_temp.check(
+  (select cardinality(revoked_device_ids) = 2 and cardinality(revoked_link_ids) = 1
+     from public.rotate_printed_link(current_setting('tf.rid')::uuid, 'waiter', true)),
+  'renovar y desconectar revoca el QR anterior y los 2 móviles que entraron con QR impresos');
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
 select pg_temp.check((select count(*) = 0 from public.restaurants), 'un dispositivo revocado pierde el acceso');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000e","is_anonymous":true}', false);
+select pg_temp.check((select count(*) = 0 from public.floor_elements), 'el otro móvil revocado tampoco ve el plano');
 
 -- ── Sin sesión (anon) ───────────────────────────────────────────────────────
 reset role;

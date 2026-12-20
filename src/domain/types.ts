@@ -177,24 +177,55 @@ export interface BoundDevice {
   id: Id;
   label: string;
   role: DeviceRole;
+  /** Enlace/QR con el que se vinculó (null si ese enlace ya no existe). */
+  linkId: Id | null;
   lastSeenAt: IsoDateTime | null;
   batteryPct: number | null;
   charging: boolean | null;
   revokedAt: IsoDateTime | null;
 }
 
+/**
+ * printed   = QR para imprimir y pegar en barra/cocina: no caduca, hay uno activo por rol,
+ *             el gerente puede volver a verlo para reimprimirlo y renovarlo cuando quiera.
+ * temporary = enlace para enviar (p. ej. por WhatsApp): caduca y no se puede volver a ver.
+ */
+export type DeviceLinkKind = "printed" | "temporary";
+
 export interface DeviceLink {
   id: Id;
   label: string;
   role: DeviceRole;
-  expiresAt: IsoDateTime;
+  kind: DeviceLinkKind;
+  /** null en los QR impresos (no caducan; se invalidan renovándolos). */
+  expiresAt: IsoDateTime | null;
   revokedAt: IsoDateTime | null;
   usedAt: IsoDateTime | null;
+  createdAt: IsoDateTime;
 }
 
-/** El token en claro solo existe en el momento de crearlo (en BD se guarda su hash). */
+/** Enlace con su URL de vinculación (el token solo se entrega al gerente o al crearlo). */
 export interface CreatedDeviceLink {
   link: DeviceLink;
   token: string;
   url: string;
+}
+
+export interface LinkRevocation {
+  /** Dispositivos desconectados como consecuencia (los que entraron con ese QR/enlace). */
+  revokedDeviceIds: Id[];
+}
+
+export interface LinkRotation extends LinkRevocation {
+  created: CreatedDeviceLink;
+  /** QR impresos anteriores que dejan de funcionar. */
+  revokedLinkIds: Id[];
+}
+
+export type LinkStatus = "active" | "expired" | "revoked";
+
+export function linkStatus(link: Pick<DeviceLink, "revokedAt" | "expiresAt">, now: number = Date.now()): LinkStatus {
+  if (link.revokedAt) return "revoked";
+  if (link.expiresAt && Date.parse(link.expiresAt) <= now) return "expired";
+  return "active";
 }

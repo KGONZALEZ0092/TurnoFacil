@@ -12,6 +12,7 @@ import {
 } from "./domain";
 import { repoErrorMessage, useRepoQuery, useRepository } from "./repositories/react";
 import { MenuEditor } from "./features/menu/MenuEditor";
+import { DeviceAccessPanel } from "./features/devices/DeviceAccessPanel";
 import {
   LayoutGrid,
   ClipboardList,
@@ -93,34 +94,6 @@ const STATUS_META = {
   bill_requested: { label: "Cuenta", bg: "bg-indigo-50 border-indigo-400 text-indigo-900 dark:bg-indigo-950/50 dark:border-indigo-700 dark:text-indigo-200" },
   cleaning: { label: "Limpieza", bg: "bg-rose-50 border-rose-300 text-rose-900 dark:bg-rose-950/40 dark:border-rose-700 dark:text-rose-200" },
 };
-
-function SimpleQrSvg({ value, size = 124 }) {
-  const cells = 21;
-  const seed = Array.from(value).reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) >>> 0, 7);
-  const isFinder = (r, c) => {
-    const inCorner = (rr, cc) => rr >= 0 && rr < 7 && cc >= 0 && cc < 7;
-    if (inCorner(r, c) || inCorner(r, c - (cells - 7)) || inCorner(r - (cells - 7), c)) {
-      const lr = r >= cells - 7 ? r - (cells - 7) : r;
-      const lc = c >= cells - 7 ? c - (cells - 7) : c;
-      return lr === 0 || lr === 6 || lc === 0 || lc === 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4);
-    }
-    return null;
-  };
-  const rects = [];
-  for (let r = 0; r < cells; r++) {
-    for (let c = 0; c < cells; c++) {
-      const f = isFinder(r, c);
-      const dark = f !== null ? f : (((seed ^ (r * 197 + c * 97 + r * c * 13)) >>> ((r + c) % 16)) & 1) === 1;
-      if (dark) rects.push(<rect key={`${r}-${c}`} x={c} y={r} width={1} height={1} />);
-    }
-  }
-  return (
-    <svg width={size} height={size} viewBox={`-1 -1 ${cells + 2} ${cells + 2}`} className="rounded-xl border border-slate-200 bg-white p-1.5 text-slate-900">
-      <rect x={-1} y={-1} width={cells + 2} height={cells + 2} fill="#fff" />
-      <g fill="currentColor">{rects}</g>
-    </svg>
-  );
-}
 
 function TurnoFacilLogo({ size = 32, className = "" }) {
   return (
@@ -305,6 +278,36 @@ export default function App() {
     [showToast]
   );
 
+  // ── Vinculación por QR (/vincular?token=...) ───────────────────────────────
+  const [bindToken, setBindToken] = useState(() => {
+    try {
+      const url = new URL(window.location.href);
+      return url.pathname.replace(/\/+$/, "") === "/vincular" ? url.searchParams.get("token") ?? "" : null;
+    } catch {
+      return null;
+    }
+  });
+  const [bindLabel, setBindLabel] = useState("");
+  const [bindError, setBindError] = useState(null);
+  // Dispositivo vinculado en este navegador: { deviceId, role, label }
+  const [deviceSession, setDeviceSession] = useState(null);
+  const [enteredViaDevice, setEnteredViaDevice] = useState(false);
+  const thisDevice = deviceSession ? devices.find((d) => d.id === deviceSession.deviceId) : null;
+  const thisDeviceRevoked = Boolean(thisDevice?.revokedAt);
+
+  // Si el gerente desconecta este dispositivo, se le saca de la app al momento.
+  useEffect(() => {
+    if (accessRole && enteredViaDevice && thisDeviceRevoked) {
+      setAccessRole(null);
+      setEnteredViaDevice(false);
+      showToast("Este dispositivo ha sido desconectado por el gerente. Escanea el QR nuevo.");
+    }
+  }, [accessRole, enteredViaDevice, thisDeviceRevoked, showToast]);
+
+  const clearBindUrl = useCallback(() => {
+    if (window.location.pathname.startsWith("/vincular")) window.history.replaceState(null, "", "/");
+  }, []);
+
   // Plano y zonas
   const [zoneIdState, setZoneId] = useState(null);
   const zoneId = zoneIdState ?? zones[0]?.id ?? null;
@@ -350,10 +353,6 @@ export default function App() {
   const [kdsLayout, setKdsLayout] = useState("auto"); // 'auto' | 'compact' | 'grid'
   const [expandedKdsIds, setExpandedKdsIds] = useState({});
 
-  // Dispositivos: último enlace de vinculación generado (el token solo existe al crearlo)
-  const [latestLink, setLatestLink] = useState(null);
-  const linkUrl = latestLink?.url ?? "https://turnofacil.es/vincular?token=TF-DEMO-2026";
-  const linkToken = latestLink?.token ?? "TF-DEMO-2026";
 
   const activeTable = useMemo(
     () => tables.find((t) => t.id === activeTableId) || null,
@@ -394,10 +393,11 @@ export default function App() {
   const { totalCents: totalPreview, remainingCents, changeCents, settled: isPaymentSettled } = settlement;
 
   const enterRole = useCallback(
-    async (role) => {
+    async (role, viaDevice = false) => {
       const members = await repo.listStaff();
       const member = members.find((s) => s.role === role) || members[0] || null;
       setAccessRole(role);
+      setEnteredViaDevice(viaDevice);
       setActiveStaff(member);
       setPinLocked(false);
       setPinInput("");
@@ -699,7 +699,8 @@ export default function App() {
     setActiveTableId(null);
     setCheckoutOpen(false);
     setGroupSelectIds([]);
-    setLatestLink(null);
+    setDeviceSession(null);
+    setEnteredViaDevice(false);
     showToast(`Demo restaurada (${restaurant?.name ?? "Bar La Esquina"})`);
   };
 
@@ -713,12 +714,6 @@ export default function App() {
       () => repo.updateSettings({ hasKitchenDisplay: !hasKitchenDisplay }),
       !hasKitchenDisplay ? "Pantalla de cocina activada" : "Modo híbrido sin pantalla en cocina"
     );
-
-  const createLink = (role) =>
-    runAction(
-      () => repo.createDeviceLink({ role, label: role === "kitchen" ? "Cocina / Barra" : "Sala", ttlMinutes: 24 * 60 }),
-      "Nuevo enlace de vinculación (24 h)"
-    ).then((created) => created && setLatestLink(created));
 
   const exportCsv = () => {
     const header = "id,mesa,metodo,subtotal_eur,propina_eur,tarjeta_eur,efectivo_eur,total_eur,fecha\n";
@@ -734,6 +729,93 @@ export default function App() {
     a.click();
     URL.revokeObjectURL(url);
   };
+
+  const confirmBinding = async () => {
+    try {
+      const device = await repo.redeemDeviceLink(bindToken ?? "", bindLabel);
+      setDeviceSession({ deviceId: device.id, role: device.role, label: device.label });
+      setBindToken(null);
+      setBindLabel("");
+      setBindError(null);
+      clearBindUrl();
+      await enterRole(device.role, true);
+      showToast(`Dispositivo vinculado · ${device.label}`);
+    } catch (err) {
+      setBindError(repoErrorMessage(err));
+    }
+  };
+
+  const simulateScan = async (role) => {
+    const printed = await runAction(() => repo.getPrintedLink(role));
+    setBindError(null);
+    setBindToken(printed?.token ?? "");
+  };
+
+  // Pantalla de vinculación (al abrir el enlace del QR)
+  if (bindToken !== null && !accessRole) {
+    return (
+      <div className={darkMode ? "dark" : ""}>
+        <div className="flex min-h-screen items-center justify-center bg-slate-100 px-4 py-8 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void confirmBinding();
+            }}
+            className="w-full max-w-sm space-y-4 rounded-3xl bg-white p-6 shadow-xl dark:bg-slate-900"
+            aria-label="Vincular dispositivo"
+          >
+            <div className="flex flex-col items-center text-center">
+              <TurnoFacilLogo size={48} />
+              <h1 className="mt-3 text-xl font-extrabold">Vincular este dispositivo</h1>
+              <p className="text-sm text-slate-500">{restaurant?.name ?? ""}</p>
+            </div>
+            <label className="block text-xs font-bold">
+              Nombre de este dispositivo
+              <input
+                value={bindLabel}
+                onChange={(e) => setBindLabel(e.target.value)}
+                placeholder="p. ej. Móvil de Lucía"
+                maxLength={40}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-3 text-sm font-bold dark:border-slate-700 dark:bg-slate-800"
+              />
+            </label>
+            <label className="block text-xs font-bold">
+              Código del QR
+              <input
+                value={bindToken}
+                onChange={(e) => setBindToken(e.target.value)}
+                placeholder="TF-..."
+                autoCapitalize="characters"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-3 font-mono text-sm dark:border-slate-700 dark:bg-slate-800"
+              />
+            </label>
+            {bindError && (
+              <p role="alert" className="rounded-xl bg-rose-50 p-3 text-xs font-bold text-rose-800 dark:bg-rose-950/50 dark:text-rose-200">
+                {bindError}
+              </p>
+            )}
+            <button type="submit" className="min-h-[52px] w-full rounded-xl bg-emerald-600 text-sm font-extrabold text-white hover:bg-emerald-700">
+              Vincular
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setBindToken(null);
+                setBindError(null);
+                clearBindUrl();
+              }}
+              className="min-h-[44px] w-full rounded-xl border border-slate-300 text-xs font-bold dark:border-slate-700"
+            >
+              Cancelar
+            </button>
+            <p className="text-center text-[11px] text-slate-500">
+              El QR solo une este dispositivo al local y a su rol. Cada persona se identifica después con su PIN.
+            </p>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   // Pantalla /acceso
   if (!accessRole) {
@@ -809,6 +891,37 @@ export default function App() {
               </button>
             </div>
 
+            {deviceSession && (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border-2 p-4 ${
+                  thisDeviceRevoked
+                    ? "border-rose-300 bg-rose-50 dark:border-rose-800 dark:bg-rose-950/40"
+                    : "border-emerald-300 bg-emerald-50 dark:border-emerald-800 dark:bg-emerald-950/40"
+                }`}
+              >
+                <div className="flex items-center gap-2 text-sm">
+                  <Smartphone className="h-5 w-5" />
+                  <div>
+                    <div className="font-extrabold">Este dispositivo: {deviceSession.label}</div>
+                    <div className="text-xs">
+                      {thisDeviceRevoked
+                        ? "Desconectado por el gerente. Escanea el QR nuevo para volver a entrar."
+                        : deviceSession.role === "kitchen" ? "Vinculado a Cocina / Barra" : "Vinculado a Sala"}
+                    </div>
+                  </div>
+                </div>
+                {thisDeviceRevoked ? (
+                  <button type="button" onClick={() => setDeviceSession(null)} className="min-h-[44px] rounded-xl border border-rose-300 px-4 text-xs font-bold dark:border-rose-800">
+                    Olvidar
+                  </button>
+                ) : (
+                  <button type="button" onClick={() => enterRole(deviceSession.role, true)} className="min-h-[44px] rounded-xl bg-emerald-600 px-4 text-xs font-extrabold text-white">
+                    Entrar
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="flex flex-wrap justify-center gap-2">
               <button
                 type="button"
@@ -818,14 +931,18 @@ export default function App() {
                 <Sparkles className="h-3.5 w-3.5 text-emerald-500" />
                 Demo guiada (Bar La Esquina)
               </button>
-              <button
-                type="button"
-                onClick={() => enterRole("waiter")}
-                className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-4 py-1.5 text-xs font-bold text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300"
-              >
-                <QrCode className="h-3.5 w-3.5" />
-                /vincular?token=TF-DEMO-2026
-              </button>
+              {repo.kind === "demo" &&
+                [["waiter", "Escanear QR Sala (demo)"], ["kitchen", "Escanear QR Cocina (demo)"]].map(([role, label]) => (
+                  <button
+                    key={role}
+                    type="button"
+                    onClick={() => simulateScan(role)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-4 py-1.5 text-xs font-bold text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300"
+                  >
+                    <QrCode className="h-3.5 w-3.5" />
+                    {label}
+                  </button>
+                ))}
             </div>
             <p className="text-center text-[11px] font-medium text-slate-500 dark:text-slate-400">
               Funciona en los móviles que ya tenéis; no hace falta comprar TPV ni tablets.
@@ -1605,87 +1722,7 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-                <div className="flex flex-col items-center gap-4 sm:flex-row">
-                  <SimpleQrSvg value={linkUrl} />
-                  <div className="space-y-2 text-center sm:text-left">
-                    <h3 className="text-base font-extrabold">QR de vinculación · Camarero / Cocina</h3>
-                    <p className="text-xs text-slate-500">
-                      Token activo: <code className="font-mono font-bold">{linkToken}</code>
-                      {latestLink && (
-                        <span className="ml-1">
-                          · {latestLink.link.role === "kitchen" ? "Cocina / Barra" : "Sala"} · caduca{" "}
-                          {new Date(latestLink.link.expiresAt).toLocaleString("es-ES", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}
-                        </span>
-                      )}
-                    </p>
-                    <div className="flex flex-wrap justify-center gap-1.5 sm:justify-start">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigator.clipboard?.writeText(linkUrl);
-                          showToast("Enlace copiado");
-                        }}
-                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-slate-700"
-                      >
-                        <Copy className="h-3.5 w-3.5" /> Copiar enlace
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => createLink("waiter")}
-                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-slate-700"
-                      >
-                        <QrCode className="h-3.5 w-3.5" /> Nuevo QR sala
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => createLink("kitchen")}
-                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-slate-700"
-                      >
-                        <ChefHat className="h-3.5 w-3.5" /> Nuevo QR cocina
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                {devices.map((d) => {
-                  const battery = d.batteryPct ?? 0;
-                  const mins = d.lastSeenAt ? Math.floor((Date.now() - Date.parse(d.lastSeenAt)) / 60000) : null;
-                  const lastSeen = mins === null ? "Sin conexión" : mins < 1 ? "Ahora" : `Hace ${mins}m`;
-                  return (
-                    <div key={d.id} className={`flex items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-3.5 text-xs dark:border-slate-800 dark:bg-slate-900 ${d.revokedAt ? "opacity-50" : ""}`}>
-                      <div className="flex items-center gap-2">
-                        <Smartphone className="h-4 w-4 text-slate-500" />
-                        <div>
-                          <div className="font-bold">{d.label}</div>
-                          <div className="flex items-center gap-1 text-[11px] text-slate-500">
-                            {d.revokedAt ? "Revocado" : <><Wifi className="h-3 w-3 text-emerald-500" /> {lastSeen}</>}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        {d.batteryPct !== null && (
-                          <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${battery <= 20 ? "bg-rose-50 text-rose-700" : "bg-emerald-50 text-emerald-700"}`}>
-                            {d.charging ? <BatteryCharging className="h-3.5 w-3.5" /> : battery <= 20 ? <BatteryLow className="h-3.5 w-3.5" /> : battery <= 60 ? <BatteryMedium className="h-3.5 w-3.5" /> : <BatteryFull className="h-3.5 w-3.5" />}
-                            {battery}%
-                          </span>
-                        )}
-                        {!d.revokedAt && (
-                          <button
-                            type="button"
-                            onClick={() => runAction(() => repo.revokeDevice(d.id), `${d.label} revocado`)}
-                            className="rounded-lg border border-rose-200 px-2 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300"
-                          >
-                            Revocar
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+              <DeviceAccessPanel onToast={showToast} />
             </div>
           )}
         </main>

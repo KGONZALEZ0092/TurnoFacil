@@ -109,15 +109,6 @@ describe("DemoMemoryRepository", () => {
     expect(await repo.listShiftPayments()).toEqual([]);
   });
 
-  it("enlaces de vinculación: crea, oculta el token y revoca", async () => {
-    const created = await repo.createDeviceLink({ role: "kitchen", label: "Tablet cocina", ttlMinutes: 60 });
-    expect(created.url).toContain("/vincular?token=");
-    const links = await repo.listDeviceLinks();
-    expect(links.find((l) => l.id === created.link.id)).not.toHaveProperty("token");
-    await repo.revokeDeviceLink(created.link.id);
-    expect((await repo.listDeviceLinks()).find((l) => l.id === created.link.id)?.revokedAt).not.toBeNull();
-  });
-
   it("devuelve copias: mutar el resultado no altera el estado", async () => {
     const els = await repo.listFloorElements();
     els[0].label = "HACKED";
@@ -172,5 +163,68 @@ describe("DemoMemoryRepository · carta", () => {
     const m1 = await repo.getOpenTicket("m1");
     expect(m1!.lines.find((l) => l.name === "Patatas Bravas")).toMatchObject({ priceCents: 750, menuItemId: null });
     await expect(repo.checkoutTable({ tableId: "m1", method: "card", tipCents: 0 })).resolves.toMatchObject({ subtotalCents: 1270 });
+  });
+});
+
+describe("DemoMemoryRepository · QR y dispositivos", () => {
+  let repo: DemoMemoryRepository;
+  let clock: number;
+  beforeEach(() => {
+    clock = NOW;
+    repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => clock, linkBaseUrl: "https://bar.test" });
+  });
+  const active = async () => (await repo.listDevices()).filter((d) => !d.revokedAt).map((d) => d.id);
+
+  it("muestra el QR impreso de cada rol para reimprimir, sin exponer tokens en el listado", async () => {
+    const sala = await repo.getPrintedLink("waiter");
+    expect(sala).toMatchObject({ token: "TF-SALA-2026", url: "https://bar.test/vincular?token=TF-SALA-2026", link: { kind: "printed", expiresAt: null } });
+    for (const l of await repo.listDeviceLinks()) expect(l).not.toHaveProperty("token");
+  });
+
+  it("vincular con el QR impreso: el dispositivo recuerda con qué QR entró", async () => {
+    const dev = await repo.redeemDeviceLink("TF-SALA-2026", "Móvil de Lucía");
+    expect(dev).toMatchObject({ role: "waiter", linkId: "qr_sala", label: "Móvil de Lucía", revokedAt: null });
+    expect((await repo.listDeviceLinks()).find((l) => l.id === "qr_sala")?.usedAt).toBe(new Date(NOW).toISOString());
+  });
+
+  it("renovar SIN desconectar: el papel viejo deja de valer, los móviles siguen", async () => {
+    const before = await active();
+    const rot = await repo.rotatePrintedLink("waiter", { revokeDevices: false });
+    expect(rot.revokedLinkIds).toEqual(["qr_sala"]);
+    expect(rot.revokedDeviceIds).toEqual([]);
+    expect(await active()).toEqual(before);
+    await expect(repo.redeemDeviceLink("TF-SALA-2026", "x")).rejects.toMatchObject({ code: "forbidden", message: expect.stringMatching(/ya no es válido/) });
+    await expect(repo.redeemDeviceLink(rot.created.token, "Nuevo")).resolves.toMatchObject({ linkId: rot.created.link.id });
+    expect((await repo.getPrintedLink("waiter"))?.token).toBe(rot.created.token);
+  });
+
+  it("renovar Y desconectar: caen los móviles de QR impresos anteriores de ese rol, no los de cocina", async () => {
+    await repo.rotatePrintedLink("waiter", { revokeDevices: false }); // dev_1 y dev_3 entraron con el QR original
+    const rot = await repo.rotatePrintedLink("waiter", { revokeDevices: true });
+    expect(rot.revokedDeviceIds.sort()).toEqual(["dev_1", "dev_3"]);
+    expect(await active()).toEqual(["dev_2"]);
+    expect((await repo.listDeviceLinks()).filter((l) => l.kind === "printed").map((l) => l.role).sort()).toEqual(["kitchen", "waiter"]);
+  });
+
+  it("enlace temporal: caduca y se puede revocar junto con sus dispositivos", async () => {
+    const tmp = await repo.createTemporaryLink({ role: "kitchen", label: "Tablet nueva", ttlMinutes: 30 });
+    expect(tmp.link).toMatchObject({ kind: "temporary", expiresAt: new Date(NOW + 30 * 60_000).toISOString() });
+    const dev = await repo.redeemDeviceLink(tmp.token, "Tablet nueva");
+    clock = NOW + 31 * 60_000;
+    await expect(repo.redeemDeviceLink(tmp.token, "Otra")).rejects.toMatchObject({ message: expect.stringMatching(/caducado/) });
+    expect((await repo.listDeviceLinks()).some((l) => l.id === tmp.link.id)).toBe(false);
+    expect((await repo.listDeviceLinks({ includeInactive: true })).some((l) => l.id === tmp.link.id)).toBe(true);
+    const res = await repo.revokeDeviceLink(tmp.link.id, { revokeDevices: true });
+    expect(res.revokedDeviceIds).toEqual([dev.id]);
+  });
+
+  it("valida los enlaces temporales", async () => {
+    await expect(repo.createTemporaryLink({ role: "waiter", label: " ", ttlMinutes: 60 })).rejects.toMatchObject({ code: "invalid" });
+    await expect(repo.createTemporaryLink({ role: "waiter", label: "x", ttlMinutes: 8 * 24 * 60 })).rejects.toMatchObject({ code: "invalid" });
+  });
+
+  it("revocar un dispositivo concreto", async () => {
+    await repo.revokeDevice("dev_3");
+    expect(await active()).toEqual(["dev_1", "dev_2"]);
   });
 });

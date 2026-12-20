@@ -130,12 +130,13 @@ export function createDemoState(now: number = Date.now()): DemoState {
       { id: "te4", staffId: "s4", action: "in", at: minutesAgo(420, now), correctionReason: null },
     ],
     devices: [
-      { id: "dev_1", label: "Móvil Sala (Carlos)", role: "waiter", lastSeenAt: minutesAgo(0, now), batteryPct: 78, charging: false, revokedAt: null },
-      { id: "dev_2", label: "Tablet Cocina", role: "kitchen", lastSeenAt: minutesAgo(0, now), batteryPct: 92, charging: true, revokedAt: null },
-      { id: "dev_3", label: "Móvil Terraza", role: "waiter", lastSeenAt: minutesAgo(2, now), batteryPct: 19, charging: false, revokedAt: null },
+      { id: "dev_1", label: "Móvil Sala (Carlos)", role: "waiter", linkId: "qr_sala", lastSeenAt: minutesAgo(0, now), batteryPct: 78, charging: false, revokedAt: null },
+      { id: "dev_2", label: "Tablet Cocina", role: "kitchen", linkId: "qr_cocina", lastSeenAt: minutesAgo(0, now), batteryPct: 92, charging: true, revokedAt: null },
+      { id: "dev_3", label: "Móvil Terraza", role: "waiter", linkId: "qr_sala", lastSeenAt: minutesAgo(2, now), batteryPct: 19, charging: false, revokedAt: null },
     ],
     deviceLinks: [
-      { id: "qr_1", label: "Demo Sala", role: "waiter", token: "TF-DEMO-2026", expiresAt: new Date(now + 7 * 24 * 3_600_000).toISOString(), revokedAt: null, usedAt: null },
+      { id: "qr_sala", label: "QR Sala", role: "waiter", kind: "printed", token: "TF-SALA-2026", expiresAt: null, revokedAt: null, usedAt: minutesAgo(3 * 24 * 60, now), createdAt: minutesAgo(30 * 24 * 60, now) },
+      { id: "qr_cocina", label: "QR Cocina / Barra", role: "kitchen", kind: "printed", token: "TF-COCINA-2026", expiresAt: null, revokedAt: null, usedAt: minutesAgo(30 * 24 * 60, now), createdAt: minutesAgo(30 * 24 * 60, now) },
     ],
   };
 }

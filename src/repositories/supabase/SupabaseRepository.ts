@@ -1,6 +1,8 @@
 import type { PostgrestError, RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
 import { computeSettlement, linesSubtotal, summarizePayments } from "../../domain/checkout";
 import { normalizeElement } from "../../domain/floor";
+import { linkStatus } from "../../domain/types";
+import { bindDeviceWithToken } from "./session";
 import { distributeTips } from "../../domain/tips";
 import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { workedHoursByStaff } from "../../domain/timeTracking";
@@ -14,6 +16,8 @@ import type {
   FloorElement,
   Id,
   IsoDateTime,
+  LinkRevocation,
+  LinkRotation,
   MenuItem,
   Payment,
   Restaurant,
@@ -39,6 +43,7 @@ import {
   type StaffInput,
 } from "../Repository";
 import {
+  BOUND_DEVICE_COLUMNS,
   DEVICE_LINK_COLUMNS,
   STAFF_COLUMNS,
   fromFloorElementLayout,
@@ -124,7 +129,7 @@ export interface SupabaseRepositoryOptions {
  * - Todas las consultas filtran explícitamente por `restaurant_id`, además de
  *   la RLS del servidor (defensa en profundidad).
  * - Las operaciones sensibles van por RPC (`checkout_table`, `close_shift`,
- *   `verify_staff_pin`, `clock_staff`, `create_device_link`…).
+ *   `verify_staff_pin`, `clock_staff`, `rotate_printed_link`…).
  */
 export class SupabaseRepository implements Repository {
   readonly kind = "supabase" as const;
@@ -565,13 +570,17 @@ export class SupabaseRepository implements Repository {
     return rows.map(toTimeEntry);
   }
 
-  // ─── Dispositivos ──────────────────────────────────────────────────────────
+  // ─── Dispositivos y QR ─────────────────────────────────────────────────────
+
+  private linkUrl(token: string): string {
+    return `${this.linkBaseUrl}/vincular?token=${encodeURIComponent(token)}`;
+  }
 
   async listDevices(): Promise<BoundDevice[]> {
     const rows = await this.run(
       this.db
         .from("bound_devices")
-        .select("id, label, role, last_seen_at, battery_pct, charging, revoked_at")
+        .select(BOUND_DEVICE_COLUMNS)
         .eq("restaurant_id", this.restaurantId)
         .order("created_at")
         .returns<BoundDeviceRow[]>(),
@@ -590,24 +599,51 @@ export class SupabaseRepository implements Repository {
     );
   }
 
-  async listDeviceLinks(): Promise<DeviceLink[]> {
-    const rows = await this.run(
-      this.db
-        .from("device_links")
-        .select(DEVICE_LINK_COLUMNS)
-        .eq("restaurant_id", this.restaurantId)
-        .order("created_at", { ascending: false })
-        .returns<DeviceLinkRow[]>(),
-    );
-    return rows.map(toDeviceLink);
+  async listDeviceLinks(opts: { includeInactive?: boolean } = {}): Promise<DeviceLink[]> {
+    let q = this.db.from("device_links").select(DEVICE_LINK_COLUMNS).eq("restaurant_id", this.restaurantId);
+    if (!opts.includeInactive) q = q.is("revoked_at", null);
+    const rows = await this.run(q.order("created_at", { ascending: false }).returns<DeviceLinkRow[]>());
+    const links = rows.map(toDeviceLink);
+    return opts.includeInactive ? links : links.filter((l) => linkStatus(l) === "active");
   }
 
-  async createDeviceLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink> {
+  async getPrintedLink(role: DeviceRole): Promise<CreatedDeviceLink | null> {
+    const rows = (await this.run(
+      this.db.rpc("get_printed_link", { p_restaurant_id: this.restaurantId, p_role: role }),
+    )) as { id: string; label: string; token: string; created_at: string; used_at: string | null }[] | null;
+    const r = rows?.[0];
+    if (!r) return null;
+    return {
+      link: { id: r.id, label: r.label, role, kind: "printed", expiresAt: null, revokedAt: null, usedAt: r.used_at, createdAt: r.created_at },
+      token: r.token,
+      url: this.linkUrl(r.token),
+    };
+  }
+
+  async rotatePrintedLink(role: DeviceRole, opts: { revokeDevices: boolean }): Promise<LinkRotation> {
+    const r = await this.run(
+      this.db
+        .rpc("rotate_printed_link", { p_restaurant_id: this.restaurantId, p_role: role, p_revoke_devices: opts.revokeDevices })
+        .single<{ id: string; token: string; created_at: string; revoked_link_ids: string[]; revoked_device_ids: string[] }>(),
+    );
+    const label = role === "kitchen" ? "QR Cocina / Barra" : "QR Sala";
+    return {
+      created: {
+        link: { id: r.id, label, role, kind: "printed", expiresAt: null, revokedAt: null, usedAt: null, createdAt: r.created_at },
+        token: r.token,
+        url: this.linkUrl(r.token),
+      },
+      revokedLinkIds: r.revoked_link_ids ?? [],
+      revokedDeviceIds: r.revoked_device_ids ?? [],
+    };
+  }
+
+  async createTemporaryLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink> {
     const label = input.label.trim();
-    if (!label) throw new RepositoryError("invalid", "Pon un nombre al enlace (p. ej. «Tablet cocina»)");
+    if (!label) throw new RepositoryError("invalid", "Pon un nombre al enlace (p. ej. «Móvil de Lucía»)");
     const created = await this.run(
       this.db
-        .rpc("create_device_link", {
+        .rpc("create_temporary_link", {
           p_restaurant_id: this.restaurantId,
           p_role: input.role,
           p_label: label,
@@ -616,21 +652,35 @@ export class SupabaseRepository implements Repository {
         .single<{ id: string; token: string; expires_at: string }>(),
     );
     return {
-      link: { id: created.id, label, role: input.role, expiresAt: created.expires_at, revokedAt: null, usedAt: null },
+      link: {
+        id: created.id,
+        label,
+        role: input.role,
+        kind: "temporary",
+        expiresAt: created.expires_at,
+        revokedAt: null,
+        usedAt: null,
+        createdAt: new Date().toISOString(),
+      },
       token: created.token,
-      url: `${this.linkBaseUrl}/vincular?token=${encodeURIComponent(created.token)}`,
+      url: this.linkUrl(created.token),
     };
   }
 
-  async revokeDeviceLink(linkId: Id): Promise<void> {
-    await this.run(
-      this.db
-        .from("device_links")
-        .update({ revoked_at: new Date().toISOString() })
-        .eq("restaurant_id", this.restaurantId)
-        .eq("id", linkId)
-        .is("revoked_at", null),
-    );
+  async revokeDeviceLink(linkId: Id, opts: { revokeDevices?: boolean } = {}): Promise<LinkRevocation> {
+    const ids = (await this.run(
+      this.db.rpc("revoke_device_link", { p_link_id: linkId, p_revoke_devices: opts.revokeDevices ?? false }),
+    )) as string[] | null;
+    return { revokedDeviceIds: ids ?? [] };
+  }
+
+  async redeemDeviceLink(token: string, deviceLabel: string): Promise<BoundDevice> {
+    const device = await bindDeviceWithToken(this.db, token, deviceLabel);
+    if (device.restaurantId !== this.restaurantId) {
+      throw new RepositoryError("conflict", "Este QR es de otro local");
+    }
+    const { restaurantId: _restaurantId, ...rest } = device;
+    return rest;
   }
 
   // ─── Realtime ──────────────────────────────────────────────────────────────

@@ -3,6 +3,7 @@ import { isServiceable, normalizeElement } from "../../domain/floor";
 import { distributeTips } from "../../domain/tips";
 import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { ALLOWED_CLOCK_ACTIONS, clockStateOf, workedHoursByStaff } from "../../domain/timeTracking";
+import { linkStatus } from "../../domain/types";
 import type {
   BoundDevice,
   CashSummary,
@@ -13,6 +14,8 @@ import type {
   FloorElement,
   Id,
   IsoDateTime,
+  LinkRevocation,
+  LinkRotation,
   MenuItem,
   Payment,
   Restaurant,
@@ -494,7 +497,35 @@ export class DemoMemoryRepository implements Repository {
     );
   }
 
-  // ─── Dispositivos ──────────────────────────────────────────────────────────
+  // ─── Dispositivos y QR ─────────────────────────────────────────────────────
+
+  private linkUrl(token: string): string {
+    return `${this.linkBaseUrl}/vincular?token=${encodeURIComponent(token)}`;
+  }
+
+  private newToken(role: DeviceRole): string {
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const bytes = crypto.getRandomValues(new Uint8Array(8));
+    const code = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
+    return `TF-${role === "kitchen" ? "C" : "S"}-${code}`;
+  }
+
+  private publicLink({ token: _token, ...link }: DemoState["deviceLinks"][number]): DeviceLink {
+    return clone(link);
+  }
+
+  /** Revoca los dispositivos activos vinculados con alguno de esos enlaces. */
+  private revokeDevicesOf(linkIds: Id[]): Id[] {
+    const at = this.nowIso();
+    const revoked: Id[] = [];
+    this.state.devices.forEach((d) => {
+      if (!d.revokedAt && d.linkId && linkIds.includes(d.linkId)) {
+        d.revokedAt = at;
+        revoked.push(d.id);
+      }
+    });
+    return revoked;
+  }
 
   async listDevices(): Promise<BoundDevice[]> {
     return clone(this.state.devices);
@@ -507,32 +538,97 @@ export class DemoMemoryRepository implements Repository {
     this.emit("devices");
   }
 
-  async listDeviceLinks(): Promise<DeviceLink[]> {
-    return clone(this.state.deviceLinks.map(({ token: _token, ...link }) => link));
+  async listDeviceLinks(opts: { includeInactive?: boolean } = {}): Promise<DeviceLink[]> {
+    const now = this.now();
+    return this.state.deviceLinks
+      .filter((l) => opts.includeInactive || linkStatus(l, now) === "active")
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((l) => this.publicLink(l));
   }
 
-  async createDeviceLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink> {
-    if (!input.label.trim()) throw new RepositoryError("invalid", "Pon un nombre al enlace (p. ej. «Tablet cocina»)");
-    if (!(input.ttlMinutes > 0)) throw new RepositoryError("invalid", "La caducidad debe ser positiva");
-    const token = `TF-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-    const link: DeviceLink = {
+  async getPrintedLink(role: DeviceRole): Promise<CreatedDeviceLink | null> {
+    const link = this.state.deviceLinks.find((l) => l.kind === "printed" && l.role === role && !l.revokedAt);
+    return link ? { link: this.publicLink(link), token: link.token, url: this.linkUrl(link.token) } : null;
+  }
+
+  async rotatePrintedLink(role: DeviceRole, opts: { revokeDevices: boolean }): Promise<LinkRotation> {
+    const at = this.nowIso();
+    const previous = this.state.deviceLinks.filter((l) => l.kind === "printed" && l.role === role);
+    const revokedLinkIds = previous.filter((l) => !l.revokedAt).map((l) => l.id);
+    previous.forEach((l) => (l.revokedAt ??= at));
+    const revokedDeviceIds = opts.revokeDevices ? this.revokeDevicesOf(previous.map((l) => l.id)) : [];
+
+    const token = this.newToken(role);
+    const link = {
       id: this.newId("qr"),
-      label: input.label.trim(),
+      label: role === "kitchen" ? "QR Cocina / Barra" : "QR Sala",
+      role,
+      kind: "printed" as const,
+      token,
+      expiresAt: null,
+      revokedAt: null,
+      usedAt: null,
+      createdAt: at,
+    };
+    this.state.deviceLinks.push(link);
+    this.emit("devices");
+    return { created: { link: this.publicLink(link), token, url: this.linkUrl(token) }, revokedLinkIds, revokedDeviceIds };
+  }
+
+  async createTemporaryLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink> {
+    const label = input.label.trim();
+    if (!label) throw new RepositoryError("invalid", "Pon un nombre al enlace (p. ej. «Móvil de Lucía»)");
+    if (!(input.ttlMinutes >= 1 && input.ttlMinutes <= 7 * 24 * 60)) {
+      throw new RepositoryError("invalid", "Un enlace temporal dura entre 1 minuto y 7 días");
+    }
+    const token = this.newToken(input.role);
+    const link = {
+      id: this.newId("lnk"),
+      label,
       role: input.role,
+      kind: "temporary" as const,
+      token,
       expiresAt: new Date(this.now() + input.ttlMinutes * 60_000).toISOString(),
       revokedAt: null,
       usedAt: null,
+      createdAt: this.nowIso(),
     };
-    this.state.deviceLinks.push({ ...link, token });
+    this.state.deviceLinks.push(link);
     this.emit("devices");
-    return { link: clone(link), token, url: `${this.linkBaseUrl}/vincular?token=${encodeURIComponent(token)}` };
+    return { link: this.publicLink(link), token, url: this.linkUrl(token) };
   }
 
-  async revokeDeviceLink(linkId: Id): Promise<void> {
+  async revokeDeviceLink(linkId: Id, opts: { revokeDevices?: boolean } = {}): Promise<LinkRevocation> {
     const link = this.state.deviceLinks.find((l) => l.id === linkId);
     if (!link) throw new RepositoryError("not_found", "Enlace no encontrado");
     link.revokedAt ??= this.nowIso();
+    const revokedDeviceIds = opts.revokeDevices ? this.revokeDevicesOf([link.id]) : [];
     this.emit("devices");
+    return { revokedDeviceIds };
+  }
+
+  async redeemDeviceLink(token: string, deviceLabel: string): Promise<BoundDevice> {
+    const link = this.state.deviceLinks.find((l) => l.token === token.trim());
+    const status = link ? linkStatus(link, this.now()) : null;
+    if (!link || status === "revoked") {
+      throw new RepositoryError("forbidden", "Este QR ya no es válido. Pide al gerente el QR nuevo.");
+    }
+    if (status === "expired") throw new RepositoryError("forbidden", "Este enlace ha caducado. Pide al gerente uno nuevo.");
+    const label = deviceLabel.trim() || (link.role === "kitchen" ? "Pantalla cocina" : "Móvil sala");
+    const device: BoundDevice = {
+      id: this.newId("dev"),
+      label,
+      role: link.role,
+      linkId: link.id,
+      lastSeenAt: this.nowIso(),
+      batteryPct: null,
+      charging: null,
+      revokedAt: null,
+    };
+    this.state.devices.push(device);
+    link.usedAt = this.nowIso();
+    this.emit("devices");
+    return clone(device);
   }
 
   subscribe(listener: ChangeListener): () => void {

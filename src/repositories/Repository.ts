@@ -4,6 +4,8 @@ import type {
   ClockAction,
   Cents,
   CreatedDeviceLink,
+  LinkRevocation,
+  LinkRotation,
   DeviceLink,
   DeviceRole,
   FloorElement,
@@ -96,12 +98,23 @@ export interface Repository {
   clock(staffId: Id, action: ClockAction): Promise<TimeEntry>;
   listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]>;
 
-  // Dispositivos
+  // Dispositivos y QR de vinculación (gestión: solo gerente)
   listDevices(): Promise<BoundDevice[]>;
   revokeDevice(deviceId: Id): Promise<void>;
-  listDeviceLinks(): Promise<DeviceLink[]>;
-  createDeviceLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink>;
-  revokeDeviceLink(linkId: Id): Promise<void>;
+  /** Por defecto solo los activos; con `includeInactive`, también caducados y revocados (historial). */
+  listDeviceLinks(opts?: { includeInactive?: boolean }): Promise<DeviceLink[]>;
+  /** QR impreso activo de un rol, con su URL para mostrarlo o reimprimirlo. */
+  getPrintedLink(role: DeviceRole): Promise<CreatedDeviceLink | null>;
+  /**
+   * Genera un QR impreso nuevo para el rol e invalida el anterior (el papel viejo deja de servir).
+   * Con `revokeDevices`, desconecta también los dispositivos que se vincularon con QR impresos anteriores.
+   */
+  rotatePrintedLink(role: DeviceRole, opts: { revokeDevices: boolean }): Promise<LinkRotation>;
+  /** Enlace temporal (para enviar por mensaje). El token solo se puede ver ahora. */
+  createTemporaryLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink>;
+  revokeDeviceLink(linkId: Id, opts?: { revokeDevices?: boolean }): Promise<LinkRevocation>;
+  /** El dispositivo escanea un QR/enlace y queda vinculado al local con el rol del enlace. */
+  redeemDeviceLink(token: string, deviceLabel: string): Promise<BoundDevice>;
 
   /** Notifica cambios (Realtime en Supabase, eventos locales en demo). Devuelve la función para darse de baja. */
   subscribe(listener: ChangeListener): () => void;

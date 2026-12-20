@@ -232,6 +232,7 @@ export const toTimeEntry = (r: TimeEntryRow): TimeEntry => ({
 
 export interface BoundDeviceRow {
   id: string;
+  device_link_id: string | null;
   label: string;
   role: BoundDevice["role"];
   last_seen_at: string | null;
@@ -243,6 +244,7 @@ export const toBoundDevice = (r: BoundDeviceRow): BoundDevice => ({
   id: r.id,
   label: r.label,
   role: r.role,
+  linkId: r.device_link_id,
   lastSeenAt: r.last_seen_at,
   batteryPct: r.battery_pct,
   charging: r.charging,
@@ -253,16 +255,21 @@ export interface DeviceLinkRow {
   id: string;
   label: string;
   role: DeviceLink["role"];
-  expires_at: string;
+  kind: DeviceLink["kind"];
+  expires_at: string | null;
   revoked_at: string | null;
   used_at: string | null;
+  created_at: string;
 }
-export const DEVICE_LINK_COLUMNS = "id, label, role, expires_at, revoked_at, used_at";
+export const DEVICE_LINK_COLUMNS = "id, label, role, kind, expires_at, revoked_at, used_at, created_at";
+export const BOUND_DEVICE_COLUMNS = "id, device_link_id, label, role, last_seen_at, battery_pct, charging, revoked_at";
 export const toDeviceLink = (r: DeviceLinkRow): DeviceLink => ({
   id: r.id,
   label: r.label,
   role: r.role,
+  kind: r.kind,
   expiresAt: r.expires_at,
   revokedAt: r.revoked_at,
   usedAt: r.used_at,
+  createdAt: r.created_at,
 });

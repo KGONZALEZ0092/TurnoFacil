@@ -41,6 +41,12 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
 ## Estado actual del código
 - `src/App.jsx`: UI del prototipo (JS) **conectada al `Repository`** vía `src/repositories/react.tsx` (`useRepository`, `useRepoQuery`). `main.tsx` arranca con `DemoMemoryRepository`. Pendiente: pasar pantallas a componentes TS.
 - `src/features/menu/MenuEditor.tsx`: gestión de la carta (solo gerente): alta, edición de precios, agotado y baja. Las líneas de comanda copian nombre y precio, así que cambiar o quitar un producto no altera lo ya pedido.
+- `src/features/devices/DeviceAccessPanel.tsx`: QR y dispositivos (solo gerente, en Equipo).
+  - **QR impresos** por rol (Sala / Cocina): no caducan; se **renuevan** (el anterior deja de valer) con opción de desconectar también los dispositivos que entraron con QR anteriores.
+  - **Enlaces temporales** (1 h–7 días) que se muestran una sola vez; anularlos desconecta sus dispositivos.
+  - `bound_devices.linkId` guarda con qué QR entró cada dispositivo. Desconectar uno suelto también es posible.
+  - `App.jsx`: pantalla `/vincular?token=…`, el acceso recuerda el dispositivo y lo expulsa si el gerente lo desconecta.
+  - Pendiente: QR de gerente con segundo factor (email o aprobación desde otro gerente), alta con código de activación y hoja imprimible de QRs.
 - `src/domain/`: tipos y lógica pura (cobro, propinas, fichajes, KDS, plano). Sin dependencias de UI ni backend. Importes en céntimos.
 - `src/repositories/Repository.ts`: interfaz común, ligada a un `restaurantId`.
   - `demo/DemoMemoryRepository.ts` + `demo/seed.ts` (Bar La Esquina).
