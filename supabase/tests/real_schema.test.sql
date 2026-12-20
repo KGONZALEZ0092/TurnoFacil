@@ -172,6 +172,12 @@ select pg_temp.check((select count(*) = 1 and bool_and(clock_out is null and pau
 select pg_temp.check((select count(*) = 1 and bool_and(ended_at is not null) from public.time_entry_breaks), 'la pausa queda con su hora de inicio y fin');
 select pg_temp.check((select public.clock_staff(current_setting('tf.carlos')::uuid, 'out') ->> 'action') = 'out', 'salida devuelve el evento');
 select pg_temp.check((select clock_out is not null from public.time_entries), 'la salida cierra la sesión');
+-- Fichaje sin conexión: llega después con su hora real (máximo 12 h atrás, nunca antes del anterior).
+select pg_temp.expect_error($$ select public.clock_staff(current_setting('tf.marta')::uuid, 'in', now() - interval '13 hours') $$, '%no es válida%');
+select public.clock_staff(current_setting('tf.marta')::uuid, 'in', now() - interval '2 hours');
+select pg_temp.expect_error($$ select public.clock_staff(current_setting('tf.marta')::uuid, 'out', now() - interval '3 hours') $$, '%anterior al último%');
+select public.clock_staff(current_setting('tf.marta')::uuid, 'out', now() - interval '30 minutes');
+select pg_temp.check((select recorded_offline and clock_out - clock_in between interval '89 minutes' and interval '91 minutes' from public.time_entries where staff_id = current_setting('tf.marta')::uuid), 'el fichaje offline guarda su hora real y queda marcado');
 select pg_temp.expect_error($$ insert into public.time_entries (restaurant_id, staff_id) values (current_setting('tf.rid')::uuid, current_setting('tf.carlos')::uuid) $$, '%permission denied%');
 
 -- Cierre de turno

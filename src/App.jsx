@@ -16,6 +16,7 @@ import { DeviceAccessPanel } from "./features/devices/DeviceAccessPanel";
 import { QrSheet } from "./features/devices/QrSheet";
 import { OnboardingForm } from "./features/onboarding/OnboardingForm";
 import { WelcomeGuide } from "./features/onboarding/WelcomeGuide";
+import { OfflineStatusBar } from "./features/offline/OfflineStatusBar";
 import { DEMO_RESTAURANT_ID } from "./repositories/demo/seed";
 import {
   LayoutGrid,
@@ -1379,6 +1380,7 @@ export default function App() {
             </button>
           </div>
         </header>
+        <OfflineStatusBar />
 
         {/* Contenido */}
         <main className="mx-auto max-w-6xl p-4">

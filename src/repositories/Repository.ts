@@ -104,7 +104,12 @@ export interface Repository {
   lockSession(): Promise<void>;
   upsertStaff(input: StaffInput): Promise<Staff>;
   setStaffPin(staffId: Id, pin: string): Promise<void>;
-  clock(staffId: Id, action: ClockAction): Promise<TimeEntry>;
+  /**
+   * Ficha entrada, pausa, reanudar o salida. `at`: hora real de un fichaje hecho sin conexión
+   * (cola offline): se acepta hasta `CLOCK_MAX_BACKDATE_HOURS` atrás, nunca en el futuro ni antes
+   * del fichaje anterior.
+   */
+  clock(staffId: Id, action: ClockAction, opts?: { at?: IsoDateTime }): Promise<TimeEntry>;
   listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]>;
 
   // Dispositivos y QR de vinculación (gestión: solo gerente)
@@ -139,6 +144,9 @@ export interface Repository {
   /** Notifica cambios (Realtime en Supabase, eventos locales en demo). Devuelve la función para darse de baja. */
   subscribe(listener: ChangeListener): () => void;
 }
+
+/** Máximo retraso aceptado para un fichaje hecho sin conexión. */
+export const CLOCK_MAX_BACKDATE_HOURS = 12;
 
 export interface CheckoutInput {
   tableId: Id;

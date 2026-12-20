@@ -57,6 +57,11 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
   - Demo: `DemoMemoryRepository.activateRestaurant` sustituye la demo por el local nuevo (códigos `TF-ALTA-0001..3`); «Demo guiada» vuelve a Bar La Esquina.
   - Supabase: `SupabaseOnboarding` exige sesión con email (enlace mágico) y llama a `activate_restaurant` (tabla `activation_codes` con hash; 10 fallos/hora). Sustituye a `create_restaurant`. Falta generar los códigos al cobrar la suscripción.
 - `src/features/devices/QrSheet.tsx`: hoja A4 imprimible con los 3 QR (Gerente en zona recortable). Desde la bienvenida y desde Equipo. `@page` A4 en `index.css`.
+- **Cola offline** (`src/repositories/offline/OfflineRepository.ts`, `withOfflineQueue(repo, { storage })`): envuelve cualquier `Repository`.
+  - Lecturas: guarda la última respuesta y la sirve sin red. Servicio (añadir/quitar producto, enviar, Lista/Reabrir, estado de mesa, cobro, fichaje): se aplica al momento sobre lo guardado y se encola; se reintenta solo (evento `online` + cada 15 s), en orden. Lo demás (plano, carta, equipo, cierre de caja, QR) exige conexión.
+  - Cobro con `clientOpId` (idempotente en ambas implementaciones y en `checkout_table`); fichaje con su hora real (`clock(..., { at })`, máx. 12 h atrás, `time_entries.recorded_offline`).
+  - Lo que el servidor rechaza al sincronizar se descarta y se avisa (`OfflineStatusBar`). Demo: botón «Probar sin conexión». Supabase: usar `browserStorage()` para que la cola sobreviva a recargas.
+  - `public/sw.js`: service worker (solo en build) para abrir la app sin red; no guarda llamadas a Supabase.
 - `src/domain/`: tipos y lógica pura (cobro, propinas, fichajes, KDS, plano). Sin dependencias de UI ni backend. Importes en céntimos.
 - `src/repositories/Repository.ts`: interfaz común, ligada a un `restaurantId`.
   - `demo/DemoMemoryRepository.ts` + `demo/seed.ts` (Bar La Esquina).

@@ -117,7 +117,8 @@ const ERROR_CODES: Record<string, RepositoryErrorCode> = {
 };
 
 function toRepoError(error: PostgrestError | Error): RepositoryError {
-  if ("code" in error && typeof error.code === "string") {
+  // supabase-js devuelve los fallos de red como error sin código («TypeError: Failed to fetch»).
+  if ("code" in error && typeof error.code === "string" && error.code !== "") {
     return new RepositoryError(ERROR_CODES[error.code] ?? "invalid", error.message);
   }
   return new RepositoryError("network", error.message || "Sin conexión con el servidor");
@@ -583,8 +584,10 @@ export class SupabaseRepository implements Repository {
     await this.run(this.db.rpc("set_staff_pin", { p_staff_id: staffId, p_pin: pin }));
   }
 
-  async clock(staffId: Id, action: ClockAction): Promise<TimeEntry> {
-    const row = (await this.run(this.db.rpc("clock_staff", { p_staff_id: staffId, p_action: action }))) as TimeEntryRow;
+  async clock(staffId: Id, action: ClockAction, opts: { at?: IsoDateTime } = {}): Promise<TimeEntry> {
+    const row = (await this.run(
+      this.db.rpc("clock_staff", { p_staff_id: staffId, p_action: action, ...(opts.at && { p_at: opts.at }) }),
+    )) as TimeEntryRow;
     return toTimeEntry(row);
   }
 

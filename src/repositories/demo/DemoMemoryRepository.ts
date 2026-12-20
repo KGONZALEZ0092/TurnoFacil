@@ -41,6 +41,7 @@ import type {
   Zone,
 } from "../../domain/types";
 import {
+  CLOCK_MAX_BACKDATE_HOURS,
   RepositoryError,
   isValidPin,
   type ChangeListener,
@@ -95,6 +96,8 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
 
   /** Códigos de activación de un solo uso ya gastados en esta sesión (sobreviven a «Resetear demo»). */
   private readonly usedActivationCodes = new Set<string>();
+  /** Cobros ya registrados por identificador de operación (reintentos de la cola offline). */
+  private readonly checkoutsByOp = new Map<string, Payment>();
 
   /** Solo demo: siguiente código de activación sin usar, para enseñar el alta. */
   demoActivationCode(): string | null {
@@ -436,6 +439,8 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
   }
 
   async checkoutTable(input: CheckoutInput): Promise<Payment> {
+    const repeated = input.clientOpId ? this.checkoutsByOp.get(`${this.restaurantId}:${input.clientOpId}`) : undefined;
+    if (repeated) return clone(repeated);
     const table = this.findElement(input.tableId);
     const ticket = this.findOpenTicket(input.tableId);
     if (!ticket || ticket.lines.length === 0) throw new RepositoryError("invalid", "La mesa no tiene nada que cobrar");
@@ -468,6 +473,7 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
       paidAt: this.nowIso(),
     };
     this.state.payments.push(payment);
+    if (input.clientOpId) this.checkoutsByOp.set(`${this.restaurantId}:${input.clientOpId}`, clone(payment));
     this.state.tickets = this.state.tickets.filter((t) => t.id !== ticket.id);
     this.state.groups = this.state.groups.filter((g) => !g.memberIds.includes(table.id));
     table.status = "cleaning";
@@ -557,13 +563,20 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
     this.state.pins[staffId] = pin;
   }
 
-  async clock(staffId: Id, action: ClockAction): Promise<TimeEntry> {
+  async clock(staffId: Id, action: ClockAction, opts: { at?: IsoDateTime } = {}): Promise<TimeEntry> {
     if (!this.state.staff.some((s) => s.id === staffId)) throw new RepositoryError("not_found", "Empleado no encontrado");
     const current = clockStateOf(this.state.timeEntries, staffId);
     if (!(ALLOWED_CLOCK_ACTIONS[current] as readonly ClockAction[]).includes(action)) {
       throw new RepositoryError("conflict", `No se puede fichar "${action}" en estado "${current}"`);
     }
-    const entry: TimeEntry = { id: this.newId("te"), staffId, action, at: this.nowIso(), correctionReason: null };
+    const now = this.now();
+    const at = opts.at ? Math.min(Date.parse(opts.at), now) : now;
+    if (opts.at && (Number.isNaN(at) || Date.parse(opts.at) > now + 120_000 || at < now - CLOCK_MAX_BACKDATE_HOURS * 3_600_000)) {
+      throw new RepositoryError("invalid", "La hora del fichaje no es válida (máximo 12 horas atrás)");
+    }
+    const last = this.state.timeEntries.filter((e) => e.staffId === staffId).reduce((m, e) => Math.max(m, Date.parse(e.at)), -Infinity);
+    if (at < last) throw new RepositoryError("invalid", "El fichaje es anterior al último registrado");
+    const entry: TimeEntry = { id: this.newId("te"), staffId, action, at: new Date(at).toISOString(), correctionReason: null };
     this.state.timeEntries.push(entry);
     this.emit("time_entries");
     return clone(entry);

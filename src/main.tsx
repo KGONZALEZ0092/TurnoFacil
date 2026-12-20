@@ -2,19 +2,30 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App.jsx";
 import { createDemoRepository } from "./repositories";
+import { memoryStorage, withOfflineQueue } from "./repositories/offline/OfflineRepository";
 import { RepositoryProvider } from "./repositories/react";
 import "./index.css";
 
 // De momento la app arranca siempre en la demo guiada (Bar La Esquina, en memoria).
-// Cuando el acceso con Supabase esté listo, aquí se elegirá createSupabaseRepository(restaurantId).
+// Cuando el acceso con Supabase esté listo, aquí se elegirá createSupabaseRepository(restaurantId)
+// envuelto con withOfflineQueue(repo, { storage: browserStorage() }) para que la cola sobreviva a recargas.
 // Los enlaces de los QR incluyen la base de despliegue (p. ej. https://usuario.github.io/TurnoFacil).
 const linkBaseUrl = window.location.origin + import.meta.env.BASE_URL.replace(/\/+$/, "");
-const repository = createDemoRepository({ linkBaseUrl });
+const demo = createDemoRepository({ linkBaseUrl });
+// La demo vive en memoria: su cola también (al recargar se reinicia todo).
+const repository = withOfflineQueue(demo, { storage: memoryStorage() });
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <RepositoryProvider repository={repository} onboarding={repository}>
+    <RepositoryProvider repository={repository} onboarding={demo}>
       <App />
     </RepositoryProvider>
   </StrictMode>,
 );
+
+// La app abre aunque no haya conexión (service worker con la app en caché).
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    void navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`, { scope: import.meta.env.BASE_URL });
+  });
+}

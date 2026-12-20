@@ -209,6 +209,10 @@ create unique index if not exists cash_shifts_one_open_idx on public.cash_shifts
 -- Comandas: una abierta por mesa como mucho.
 create unique index if not exists orders_one_open_per_table_idx on public.orders (table_id) where status = 'open';
 
+-- Fichajes hechos sin conexión (llegan con su hora real, sincronizados después).
+alter table public.time_entries
+  add column if not exists recorded_offline boolean not null default false;
+
 -- Empleados: alta sin PIN (se pone después). '!' no coincide con ningún PIN.
 alter table public.staff_members alter column pin_hash set default '!';
 
@@ -789,8 +793,10 @@ $$;
 
 -- Fichaje sobre sesiones (time_entries: entrada, salida y minutos de pausa) con la hora exacta
 -- de cada pausa en time_entry_breaks. Valida la secuencia entrada → pausa/reanudar → salida.
+-- p_at: hora real de un fichaje hecho sin conexión (cola offline). Se acepta hasta 12 h atrás,
+-- nunca en el futuro ni antes del fichaje anterior, y la sesión queda marcada (recorded_offline).
 -- Devuelve el evento: {id, staff_id, action, at}.
-create function public.clock_staff(p_staff_id uuid, p_action text)
+create function public.clock_staff(p_staff_id uuid, p_action text, p_at timestamptz default null)
 returns jsonb
 language plpgsql
 security definer
@@ -801,7 +807,8 @@ declare
   v_entry public.time_entries;
   v_break public.time_entry_breaks;
   v_last text;
-  v_now timestamptz := now();
+  v_now timestamptz := least(coalesce(p_at, now()), now());
+  v_offline boolean := p_at is not null and p_at < now() - interval '1 minute';
   v_event_id text;
 begin
   select s.restaurant_id into v_restaurant_id from public.staff_members s where s.id = p_staff_id and s.active;
@@ -820,10 +827,23 @@ begin
   ) then
     raise exception 'No se puede fichar "%" ahora (estado: %)', p_action, v_last using errcode = 'P0001';
   end if;
+  if p_at is not null and (p_at > now() + interval '2 minutes' or p_at < now() - interval '12 hours') then
+    raise exception 'La hora del fichaje no es válida (máximo 12 horas atrás)' using errcode = '22023';
+  end if;
+  if v_entry.id is not null and v_now < greatest(v_entry.clock_in, coalesce(v_entry.paused_at, '-infinity'),
+       coalesce((select max(b.ended_at) from public.time_entry_breaks b where b.time_entry_id = v_entry.id), '-infinity')) then
+    raise exception 'El fichaje es anterior al último registrado' using errcode = '22023';
+  end if;
 
+  if v_offline and v_entry.id is not null then
+    update public.time_entries set recorded_offline = true where id = v_entry.id;
+  end if;
   if p_action = 'in' then
-    insert into public.time_entries (restaurant_id, staff_id, clock_in, source)
-    values (v_restaurant_id, p_staff_id, v_now, 'pin') returning * into v_entry;
+    if v_now < coalesce((select max(e.clock_out) from public.time_entries e where e.staff_id = p_staff_id), '-infinity') then
+      raise exception 'El fichaje es anterior al último registrado' using errcode = '22023';
+    end if;
+    insert into public.time_entries (restaurant_id, staff_id, clock_in, source, recorded_offline)
+    values (v_restaurant_id, p_staff_id, v_now, 'pin', v_offline) returning * into v_entry;
     v_event_id := v_entry.id || ':in';
   elsif p_action = 'pause' then
     update public.time_entries set paused_at = v_now where id = v_entry.id;
