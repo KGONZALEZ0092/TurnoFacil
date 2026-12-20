@@ -62,10 +62,12 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
   - `demo/DemoMemoryRepository.ts` + `demo/seed.ts` (Bar La Esquina).
   - `supabase/SupabaseRepository.ts` (+ `mappers.ts`, `session.ts` para Auth/vinculación).
   - Cualquier operación nueva se añade a la interfaz y a **ambas** implementaciones, con test.
-- **Supabase real**: ya tiene su propio esquema → ver `supabase/SCHEMA_EXISTENTE.md`. `SupabaseRepository` aún usa el esquema de la propuesta y **hay que adaptarlo** al real.
-- `supabase/draft/`: propuesta de esquema/RLS/RPC (no aplicar tal cual: choca con el esquema real). Operaciones sensibles (PIN, cobro, cierre de turno, fichaje, vinculación) **solo** por RPC `security definer`.
-- `supabase/tests/`: test de RLS/RPC contra Postgres local con stub de Supabase (`npm run test:db`).
+- **Supabase real**: esquema propio del proyecto → `supabase/SCHEMA_EXISTENTE.md` (incluye la tabla «Cómo encaja TurnoFácil»). `SupabaseRepository` ya usa ese esquema (`tables`, `orders`/`order_items`, `cash_shifts`, `staff_members`, `time_entries` como sesiones…).
+  - Lo que falta lo añade `supabase/migrations/20261220120000_turnofacil_sobre_esquema_existente.sql`: **aditiva**, con comprobación previa que aborta sin cambios si el esquema no encaja. **Aún no está aplicada** en el proyecto real (hay que hacerlo desde el SQL Editor o el conector, enseñando antes el SQL al usuario).
+  - Operaciones sensibles (PIN, cobro, cierre de turno, fichaje, vinculación) **solo** por RPC `security definer`. Nombres nuevos: no tocar las `*_rpc` existentes.
+  - En el proyecto real el inicio de sesión anónimo está **desactivado**: hay que activarlo para vincular dispositivos.
+- `supabase/tests/`: `real_schema_replica.sql` (réplica generada con `scripts/replica_from_openapi.py`), `supabase_stub.sql` y `real_schema.test.sql` (`npm run test:db`). `src/repositories/supabase/SupabaseRepository.e2e.test.ts` contra PostgREST (`npm run test:e2e:supabase`).
 
 ## Comandos
-- `npm run dev` · `npm run build` (incluye `tsc -b`) · `npm test` (vitest) · `npm run test:db` (requiere Postgres local, vars `PG*`).
+- `npm run dev` · `npm run build` (incluye `tsc -b`) · `npm test` (vitest) · `npm run test:db` (requiere Postgres local, vars `PG*`) · `npm run test:e2e:supabase` (además `POSTGREST_BIN`).
 - Supabase: `.env` con `VITE_SUPABASE_URL` y `VITE_SUPABASE_PUBLISHABLE_KEY` (ver `.env.example`). Nunca la `service_role` en el cliente.

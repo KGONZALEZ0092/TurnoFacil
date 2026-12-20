@@ -1,7 +1,8 @@
 /**
  * Filas de Supabase (snake_case) ⇄ modelo de dominio (camelCase).
- * Los tipos de fila reflejan `supabase/migrations/*_init.sql`. Cuando el
- * esquema crezca conviene sustituirlos por `supabase gen types typescript`.
+ * Los tipos de fila reflejan el esquema real del proyecto (`supabase/SCHEMA_EXISTENTE.md`)
+ * más lo que añade `supabase/migrations/20261220120000_turnofacil_sobre_esquema_existente.sql`.
+ * Cuando el esquema crezca conviene sustituirlos por `supabase gen types typescript`.
  */
 import type {
   BoundDevice,
@@ -42,6 +43,7 @@ export interface ZoneRow {
 }
 export const toZone = (r: ZoneRow): Zone => ({ id: r.id, name: r.name, sortOrder: r.sort_order });
 
+/** Tabla `tables` (mesas, barras, paredes y columnas del plano). */
 export interface FloorElementRow {
   id: string;
   restaurant_id: string;
@@ -90,10 +92,11 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 
 export interface TableGroupRow {
   id: string;
-  member_ids: string[];
+  member_table_ids: string[];
   created_at: string;
 }
-export const toTableGroup = (r: TableGroupRow): TableGroup => ({ id: r.id, memberIds: r.member_ids, createdAt: r.created_at });
+export const TABLE_GROUP_COLUMNS = "id, member_table_ids, created_at";
+export const toTableGroup = (r: TableGroupRow): TableGroup => ({ id: r.id, memberIds: r.member_table_ids, createdAt: r.created_at });
 
 export interface MenuItemRow {
   id: string;
@@ -114,50 +117,63 @@ export const toMenuItem = (r: MenuItemRow): MenuItem => ({
   sortOrder: r.sort_order,
 });
 
+/**
+ * Tabla `order_items`. Estado: `sent_at` nulo = borrador (aún en la mesa);
+ * `status` 'pending' = enviada a barra/cocina, 'ready' = lista.
+ */
 export interface TicketLineRow {
   id: string;
-  ticket_id: string;
+  order_id: string;
   menu_item_id: string | null;
-  name: string;
-  price_cents: number;
+  title: string;
+  unit_price_cents: number;
   qty: number;
   station: TicketLine["station"];
-  note: string | null;
-  status: TicketLine["status"];
+  notes: string | null;
+  status: string;
   sent_at: string | null;
   ready_at: string | null;
   created_at: string;
 }
+export const lineStatusOf = (r: Pick<TicketLineRow, "status" | "sent_at">): TicketLine["status"] =>
+  r.sent_at === null ? "draft" : r.status === "ready" ? "ready" : "sent";
 export const toTicketLine = (r: TicketLineRow): TicketLine => ({
   id: r.id,
   menuItemId: r.menu_item_id,
-  name: r.name,
-  priceCents: r.price_cents,
+  name: r.title,
+  priceCents: r.unit_price_cents,
   qty: r.qty,
   station: r.station,
-  note: r.note,
-  status: r.status,
+  note: r.notes?.trim() ? r.notes : null,
+  status: lineStatusOf(r),
   sentAt: r.sent_at,
   readyAt: r.ready_at,
 });
 
+/** Tabla `orders` (comanda de una mesa) con sus `order_items`. */
 export interface TicketRow {
   id: string;
   table_id: string;
-  waiter_staff_id: string | null;
+  opened_by_staff_id: string | null;
   opened_at: string;
-  last_sent_at: string | null;
-  ticket_lines?: TicketLineRow[];
+  order_items?: TicketLineRow[];
 }
-export const toTicket = (r: TicketRow): Ticket => ({
-  id: r.id,
-  tableId: r.table_id,
-  waiterStaffId: r.waiter_staff_id,
-  openedAt: r.opened_at,
-  lastSentAt: r.last_sent_at,
-  lines: [...(r.ticket_lines ?? [])].sort((a, b) => a.created_at.localeCompare(b.created_at)).map(toTicketLine),
-});
+export const TICKET_SELECT =
+  "id, table_id, opened_by_staff_id, opened_at, order_items (id, order_id, menu_item_id, title, unit_price_cents, qty, station, notes, status, sent_at, ready_at, created_at)";
+export const toTicket = (r: TicketRow): Ticket => {
+  const lines = [...(r.order_items ?? [])].sort((a, b) => a.created_at.localeCompare(b.created_at));
+  const sent = lines.map((l) => l.sent_at).filter((v): v is string => v !== null).sort();
+  return {
+    id: r.id,
+    tableId: r.table_id,
+    waiterStaffId: r.opened_by_staff_id,
+    openedAt: r.opened_at,
+    lastSentAt: sent.length > 0 ? sent[sent.length - 1] : null,
+    lines: lines.map(toTicketLine),
+  };
+};
 
+/** Vista `tf_checkouts`: un cobro (varias filas de `payments` si es mixto) agrupado. */
 export interface PaymentRow {
   id: string;
   shift_id: string;
@@ -187,11 +203,12 @@ export const toPayment = (r: PaymentRow): Payment => ({
   paidAt: r.paid_at,
 });
 
+/** Tabla `cash_shifts` (caja del turno). */
 export interface ShiftRow {
   id: string;
   opened_at: string;
   closed_at: string | null;
-  tip_split_mode: Shift["tipSplitMode"];
+  tip_split_mode: Shift["tipSplitMode"] | null;
 }
 export const toShift = (r: ShiftRow): Shift => ({
   id: r.id,
@@ -200,55 +217,105 @@ export const toShift = (r: ShiftRow): Shift => ({
   tipSplitMode: r.tip_split_mode,
 });
 
+/** Tabla `staff_members` (sin `pin_hash`, que nunca sale del servidor). */
 export interface StaffRow {
   id: string;
   full_name: string;
   role: Staff["role"];
-  weight: number | string;
+  hourly_tip_weight: number | string;
   active: boolean;
 }
-export const STAFF_COLUMNS = "id, full_name, role, weight, active";
+export const STAFF_COLUMNS = "id, full_name, role, hourly_tip_weight, active";
 export const toStaff = (r: StaffRow): Staff => ({
   id: r.id,
   fullName: r.full_name,
   role: r.role,
-  weight: Number(r.weight),
+  weight: Number(r.hourly_tip_weight),
   active: r.active,
 });
 
+/** Evento de fichaje tal como lo devuelve la RPC `clock_staff`. */
 export interface TimeEntryRow {
   id: string;
   staff_id: string;
   action: TimeEntry["action"];
   at: string;
-  correction_reason: string | null;
 }
 export const toTimeEntry = (r: TimeEntryRow): TimeEntry => ({
   id: r.id,
   staffId: r.staff_id,
   action: r.action,
   at: r.at,
-  correctionReason: r.correction_reason,
+  correctionReason: null,
 });
+
+/**
+ * Tabla `time_entries`: una sesión de trabajo (entrada, salida y minutos de pausa) con
+ * la hora exacta de cada pausa (`time_entry_breaks`) y sus correcciones con motivo.
+ */
+export interface TimeSessionRow {
+  id: string;
+  staff_id: string;
+  clock_in: string;
+  clock_out: string | null;
+  break_minutes: number;
+  paused_at: string | null;
+  time_entry_breaks?: { id: string; started_at: string; ended_at: string | null }[];
+  time_entry_corrections?: { reason: string; created_at: string }[];
+}
+export const TIME_SESSION_SELECT =
+  "id, staff_id, clock_in, clock_out, break_minutes, paused_at, time_entry_breaks (id, started_at, ended_at), time_entry_corrections (reason, created_at)";
+
+/**
+ * Sesiones → eventos del dominio (entrada, pausa, reanudar, salida), ordenados por hora.
+ * Las sesiones antiguas con minutos de pausa pero sin pausas detalladas se representan con
+ * una pausa justo antes de la salida, para que las horas trabajadas cuadren.
+ */
+export function sessionsToTimeEntries(rows: TimeSessionRow[]): TimeEntry[] {
+  const events: TimeEntry[] = [];
+  for (const s of rows) {
+    const corrections = [...(s.time_entry_corrections ?? [])].sort((a, b) => a.created_at.localeCompare(b.created_at));
+    const reason = corrections.length > 0 ? corrections[corrections.length - 1].reason : null;
+    const ev = (id: string, action: TimeEntry["action"], at: string, correctionReason: string | null = null) =>
+      events.push({ id, staffId: s.staff_id, action, at, correctionReason });
+
+    ev(`${s.id}:in`, "in", s.clock_in, reason);
+    const breaks = [...(s.time_entry_breaks ?? [])].sort((a, b) => a.started_at.localeCompare(b.started_at));
+    for (const b of breaks) {
+      ev(`${b.id}:pause`, "pause", b.started_at);
+      // Si la salida cerró la pausa a la vez, no hay «reanudar» (se pasa de pausa a salida).
+      if (b.ended_at && b.ended_at !== s.clock_out) ev(`${b.id}:resume`, "resume", b.ended_at);
+    }
+    if (breaks.length === 0 && s.break_minutes > 0 && s.clock_out) {
+      const end = Date.parse(s.clock_out);
+      ev(`${s.id}:pause`, "pause", new Date(end - s.break_minutes * 60_000).toISOString(), reason);
+      ev(`${s.id}:resume`, "resume", new Date(end - 1).toISOString());
+    } else if (breaks.length === 0 && s.paused_at) {
+      ev(`${s.id}:pause`, "pause", s.paused_at);
+    }
+    if (s.clock_out) ev(`${s.id}:out`, "out", s.clock_out, reason);
+  }
+  return events.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+}
 
 export interface BoundDeviceRow {
   id: string;
   device_link_id: string | null;
-  label: string;
+  device_label: string;
   role: BoundDevice["role"];
   last_seen_at: string | null;
-  battery_pct: number | null;
-  charging: boolean | null;
+  battery_level: number | null;
+  battery_charging: boolean | null;
   revoked_at: string | null;
 }
 export const toBoundDevice = (r: BoundDeviceRow): BoundDevice => ({
   id: r.id,
-  label: r.label,
+  label: r.device_label,
   role: r.role,
   linkId: r.device_link_id,
   lastSeenAt: r.last_seen_at,
-  batteryPct: r.battery_pct,
-  charging: r.charging,
+  batteryPct: r.battery_level,
+  charging: r.battery_charging,
   revokedAt: r.revoked_at,
 });
 
@@ -263,7 +330,7 @@ export interface DeviceLinkRow {
   created_at: string;
 }
 export const DEVICE_LINK_COLUMNS = "id, label, role, kind, expires_at, revoked_at, used_at, created_at";
-export const BOUND_DEVICE_COLUMNS = "id, device_link_id, label, role, last_seen_at, battery_pct, charging, revoked_at";
+export const BOUND_DEVICE_COLUMNS = "id, device_link_id, device_label, role, last_seen_at, battery_level, battery_charging, revoked_at";
 /** Solicitud de gerente tal como la devuelven las RPC (`tf_manager_request_json`) o la tabla. */
 export interface ManagerBindRequestRow {
   id: string;
@@ -290,7 +357,8 @@ export const toDeviceLink = (r: DeviceLinkRow): DeviceLink => ({
   label: r.label,
   role: r.role,
   kind: r.kind,
-  expiresAt: r.expires_at,
+  // Los QR impresos no caducan: en BD llevan expires_at = 'infinity'.
+  expiresAt: r.expires_at === null || r.expires_at === "infinity" ? null : r.expires_at,
   revokedAt: r.revoked_at,
   usedAt: r.used_at,
   createdAt: r.created_at,

@@ -149,6 +149,11 @@ export interface CheckoutInput {
   /** Efectivo entregado (para validar que el cobro está saldado). */
   cashGivenCents?: Cents;
   staffId?: Id;
+  /**
+   * Identificador de la operación (lo genera el cliente). Si el cobro se reintenta con el
+   * mismo id (p. ej. desde la cola offline), el servidor no lo registra dos veces.
+   */
+  clientOpId?: string;
 }
 
 export interface StaffInput {

@@ -49,6 +49,11 @@ import {
   BOUND_DEVICE_COLUMNS,
   DEVICE_LINK_COLUMNS,
   STAFF_COLUMNS,
+  TABLE_GROUP_COLUMNS,
+  TICKET_SELECT,
+  TIME_SESSION_SELECT,
+  sessionsToTimeEntries,
+  type TimeSessionRow,
   fromFloorElementLayout,
   toBoundDevice,
   toManagerBindRequest,
@@ -80,20 +85,19 @@ import {
   type ZoneRow,
 } from "./mappers";
 
-const TICKET_SELECT =
-  "id, table_id, waiter_staff_id, opened_at, last_sent_at, ticket_lines (id, ticket_id, menu_item_id, name, price_cents, qty, station, note, status, sent_at, ready_at, created_at)";
-
 /** Tabla de Postgres → entidad que se notifica a la UI. */
 const REALTIME_TABLES: Record<string, ChangedEntity> = {
   restaurants: "restaurant",
-  floor_elements: "floor",
+  zones: "floor",
+  tables: "floor",
   table_groups: "groups",
-  tickets: "tickets",
-  ticket_lines: "tickets",
+  orders: "tickets",
+  order_items: "tickets",
   payments: "payments",
-  shifts: "shift",
-  staff: "staff",
+  cash_shifts: "shift",
+  staff_members: "staff",
   time_entries: "time_entries",
+  time_entry_breaks: "time_entries",
   bound_devices: "devices",
   manager_bind_requests: "devices",
   menu_items: "menu",
@@ -199,7 +203,11 @@ export class SupabaseRepository implements Repository {
   }
 
   async listFloorElements(zoneId?: Id): Promise<FloorElement[]> {
-    let q = this.db.from("floor_elements").select("*").eq("restaurant_id", this.restaurantId);
+    let q = this.db
+      .from("tables")
+      .select("id, restaurant_id, zone_id, label, shape, style, seats, x_pct, y_pct, w_pct, h_pct, rotation_deg, status")
+      .eq("restaurant_id", this.restaurantId)
+      .is("archived_at", null);
     if (zoneId) q = q.eq("zone_id", zoneId);
     const rows = await this.run(q.order("created_at").returns<FloorElementRow[]>());
     return rows.map(toFloorElement);
@@ -213,31 +221,34 @@ export class SupabaseRepository implements Repository {
     const keep = new Set(prepared.map((e) => e.id));
     const removedIds = existing.filter((e) => !keep.has(e.id)).map((e) => e.id);
     // Primero las bajas: si alguna mesa tiene comanda abierta el servidor lo rechaza y no se toca nada más.
+    // Las mesas con historial de comandas se archivan en servidor (no se pierden los cobros).
     if (removedIds.length > 0) {
-      await this.run(this.db.from("floor_elements").delete().eq("restaurant_id", this.restaurantId).in("id", removedIds));
+      await this.run(this.db.rpc("delete_floor_elements", { p_ids: removedIds }));
     }
     if (prepared.length > 0) {
       await this.run(
-        this.db.from("floor_elements").upsert(prepared.map((e) => fromFloorElementLayout(e, this.restaurantId)), { onConflict: "id" }),
+        this.db.from("tables").upsert(prepared.map((e) => fromFloorElementLayout(e, this.restaurantId)), { onConflict: "id" }),
       );
     }
     return this.listFloorElements(zoneId);
   }
 
   async setTableStatus(tableId: Id, status: TableStatus): Promise<void> {
-    await this.run(this.db.from("floor_elements").update({ status }).eq("restaurant_id", this.restaurantId).eq("id", tableId));
+    await this.run(this.db.from("tables").update({ status }).eq("restaurant_id", this.restaurantId).eq("id", tableId));
   }
 
   async deleteFloorElement(elementId: Id): Promise<void> {
-    const rows = await this.run(
-      this.db.from("floor_elements").delete().eq("restaurant_id", this.restaurantId).eq("id", elementId).select("id"),
-    );
-    if (rows.length === 0) throw new RepositoryError("forbidden", "No se pudo borrar el elemento (¿permisos de gerente?)");
+    await this.run(this.db.rpc("delete_floor_elements", { p_ids: [elementId] }));
   }
 
   async listTableGroups(): Promise<TableGroup[]> {
     const rows = await this.run(
-      this.db.from("table_groups").select("id, member_ids, created_at").eq("restaurant_id", this.restaurantId).returns<TableGroupRow[]>(),
+      this.db
+        .from("table_groups")
+        .select(TABLE_GROUP_COLUMNS)
+        .eq("restaurant_id", this.restaurantId)
+        .eq("status", "active")
+        .returns<TableGroupRow[]>(),
     );
     return rows.map(toTableGroup);
   }
@@ -249,11 +260,17 @@ export class SupabaseRepository implements Repository {
     if (groups.some((g) => g.memberIds.some((id) => ids.includes(id)))) {
       throw new RepositoryError("conflict", "Alguna de las mesas ya está unida a otra");
     }
+    const labels = new Map((await this.listFloorElements()).map((e) => [e.id, e.label]));
     const row = await this.run(
       this.db
         .from("table_groups")
-        .insert({ restaurant_id: this.restaurantId, member_ids: ids })
-        .select("id, member_ids, created_at")
+        .insert({
+          restaurant_id: this.restaurantId,
+          label: ids.map((id) => labels.get(id) ?? "?").join(" + "),
+          primary_table_id: ids[0],
+          member_table_ids: ids,
+        })
+        .select(TABLE_GROUP_COLUMNS)
         .single<TableGroupRow>(),
     );
     return toTableGroup(row);
@@ -303,7 +320,7 @@ export class SupabaseRepository implements Repository {
 
   async listOpenTickets(): Promise<Ticket[]> {
     const rows = await this.run(
-      this.db.from("tickets").select(TICKET_SELECT).eq("restaurant_id", this.restaurantId).eq("status", "open").returns<TicketRow[]>(),
+      this.db.from("orders").select(TICKET_SELECT).eq("restaurant_id", this.restaurantId).eq("status", "open").returns<TicketRow[]>(),
     );
     return rows.map(toTicket);
   }
@@ -311,7 +328,7 @@ export class SupabaseRepository implements Repository {
   async getOpenTicket(tableId: Id): Promise<Ticket | null> {
     const row = await this.run(
       this.db
-        .from("tickets")
+        .from("orders")
         .select(TICKET_SELECT)
         .eq("restaurant_id", this.restaurantId)
         .eq("table_id", tableId)
@@ -325,8 +342,8 @@ export class SupabaseRepository implements Repository {
     const current = await this.getOpenTicket(tableId);
     if (current) return current;
     const res = await this.db
-      .from("tickets")
-      .insert({ restaurant_id: this.restaurantId, table_id: tableId, waiter_staff_id: staffId ?? null })
+      .from("orders")
+      .insert({ restaurant_id: this.restaurantId, table_id: tableId, opened_by_staff_id: staffId ?? null })
       .select(TICKET_SELECT)
       .single<TicketRow>();
     // Si otro camarero abrió la comanda a la vez, usamos la suya.
@@ -354,25 +371,25 @@ export class SupabaseRepository implements Repository {
     const existing = ticket.lines.find((l) => l.status === "draft" && l.menuItemId === item.id && l.note === note);
     if (existing) {
       await this.run(
-        this.db.from("ticket_lines").update({ qty: existing.qty + 1 }).eq("restaurant_id", this.restaurantId).eq("id", existing.id),
+        this.db.from("order_items").update({ qty: existing.qty + 1 }).eq("restaurant_id", this.restaurantId).eq("id", existing.id),
       );
     } else {
       await this.run(
-        this.db.from("ticket_lines").insert({
+        this.db.from("order_items").insert({
           restaurant_id: this.restaurantId,
-          ticket_id: ticket.id,
+          order_id: ticket.id,
           menu_item_id: item.id,
-          name: item.name,
-          price_cents: item.price_cents,
+          title: item.name,
+          unit_price_cents: item.price_cents,
           qty: 1,
           station: item.station,
-          note,
+          notes: note ?? "",
         }),
       );
     }
     await this.run(
       this.db
-        .from("floor_elements")
+        .from("tables")
         .update({ status: "occupied" })
         .eq("restaurant_id", this.restaurantId)
         .eq("id", tableId)
@@ -385,20 +402,20 @@ export class SupabaseRepository implements Repository {
     if (!Number.isInteger(qty) || qty < 0) throw new RepositoryError("invalid", "Cantidad no válida");
     const line = await this.run(
       this.db
-        .from("ticket_lines")
-        .select("id, ticket_id, status, tickets!inner(table_id)")
+        .from("order_items")
+        .select("id, order_id, sent_at, orders!inner(table_id)")
         .eq("restaurant_id", this.restaurantId)
         .eq("id", lineId)
-        .single<Pick<TicketLineRow, "id" | "ticket_id" | "status"> & { tickets: { table_id: string } }>(),
+        .single<Pick<TicketLineRow, "id" | "order_id" | "sent_at"> & { orders: { table_id: string } }>(),
     );
-    if (line.status !== "draft") throw new RepositoryError("conflict", "La línea ya se envió a barra/cocina");
-    const q = this.db.from("ticket_lines");
+    if (line.sent_at !== null) throw new RepositoryError("conflict", "La línea ya se envió a barra/cocina");
+    const q = this.db.from("order_items");
     await this.run(
       qty === 0
         ? q.delete().eq("restaurant_id", this.restaurantId).eq("id", lineId)
         : q.update({ qty }).eq("restaurant_id", this.restaurantId).eq("id", lineId),
     );
-    const ticket = await this.getOpenTicket(line.tickets.table_id);
+    const ticket = await this.getOpenTicket(line.orders.table_id);
     if (!ticket) throw new RepositoryError("not_found", "Comanda no encontrada");
     return ticket;
   }
@@ -412,32 +429,31 @@ export class SupabaseRepository implements Repository {
     const at = new Date().toISOString();
     await this.run(
       this.db
-        .from("ticket_lines")
-        .update({ status: hasKitchenDisplay ? "sent" : "ready", sent_at: at, ready_at: hasKitchenDisplay ? null : at })
+        .from("order_items")
+        .update({ status: hasKitchenDisplay ? "pending" : "ready", sent_at: at, ready_at: hasKitchenDisplay ? null : at })
         .eq("restaurant_id", this.restaurantId)
-        .eq("ticket_id", ticket.id)
-        .eq("status", "draft"),
+        .eq("order_id", ticket.id)
+        .is("sent_at", null),
     );
-    await this.run(this.db.from("tickets").update({ last_sent_at: at }).eq("restaurant_id", this.restaurantId).eq("id", ticket.id));
     return (await this.getOpenTicket(tableId))!;
   }
 
   async markLineReady(lineId: Id): Promise<void> {
     await this.run(
       this.db
-        .from("ticket_lines")
+        .from("order_items")
         .update({ status: "ready", ready_at: new Date().toISOString() })
         .eq("restaurant_id", this.restaurantId)
         .eq("id", lineId)
-        .neq("status", "draft"),
+        .not("sent_at", "is", null),
     );
   }
 
   async reopenLine(lineId: Id): Promise<void> {
     await this.run(
       this.db
-        .from("ticket_lines")
-        .update({ status: "sent", ready_at: null })
+        .from("order_items")
+        .update({ status: "pending", ready_at: null })
         .eq("restaurant_id", this.restaurantId)
         .eq("id", lineId)
         .eq("status", "ready"),
@@ -455,7 +471,7 @@ export class SupabaseRepository implements Repository {
     const id = shiftId ?? (await this.getCurrentShift()).id;
     const rows = await this.run(
       this.db
-        .from("payments")
+        .from("tf_checkouts")
         .select("*")
         .eq("restaurant_id", this.restaurantId)
         .eq("shift_id", id)
@@ -482,18 +498,17 @@ export class SupabaseRepository implements Repository {
     });
     if (!settlement.settled) throw new RepositoryError("invalid", "El cobro no está completo");
     // El servidor vuelve a calcular el subtotal y rechaza el cobro si no cuadra.
-    const row = await this.run(
-      this.db
-        .rpc("checkout_table", {
-          p_table_id: input.tableId,
-          p_method: input.method,
-          p_tip_cents: tipCents,
-          p_card_cents: settlement.cardCents,
-          p_cash_cents: settlement.cashCents,
-          p_staff_id: input.staffId ?? null,
-        })
-        .single<PaymentRow>(),
-    );
+    const row = (await this.run(
+      this.db.rpc("checkout_table", {
+        p_table_id: input.tableId,
+        p_method: input.method,
+        p_tip_cents: tipCents,
+        p_card_cents: settlement.cardCents,
+        p_cash_cents: settlement.cashCents,
+        p_staff_id: input.staffId ?? null,
+        p_client_op_id: input.clientOpId ?? crypto.randomUUID(),
+      }),
+    )) as PaymentRow;
     return toPayment(row);
   }
 
@@ -530,7 +545,7 @@ export class SupabaseRepository implements Repository {
 
   async listStaff(): Promise<Staff[]> {
     const rows = await this.run(
-      this.db.from("staff").select(STAFF_COLUMNS).eq("restaurant_id", this.restaurantId).order("full_name").returns<StaffRow[]>(),
+      this.db.from("staff_members").select(STAFF_COLUMNS).eq("restaurant_id", this.restaurantId).order("full_name").returns<StaffRow[]>(),
     );
     return rows.map(toStaff);
   }
@@ -553,12 +568,12 @@ export class SupabaseRepository implements Repository {
     const values = {
       full_name: fullName,
       role: input.role,
-      ...(input.weight !== undefined && { weight: input.weight }),
+      ...(input.weight !== undefined && { hourly_tip_weight: input.weight }),
       ...(input.active !== undefined && { active: input.active }),
     };
     const q = input.id
-      ? this.db.from("staff").update(values).eq("restaurant_id", this.restaurantId).eq("id", input.id)
-      : this.db.from("staff").insert({ ...values, restaurant_id: this.restaurantId });
+      ? this.db.from("staff_members").update(values).eq("restaurant_id", this.restaurantId).eq("id", input.id)
+      : this.db.from("staff_members").insert({ ...values, restaurant_id: this.restaurantId });
     const row = await this.run(q.select(STAFF_COLUMNS).single<StaffRow>());
     return toStaff(row);
   }
@@ -569,20 +584,26 @@ export class SupabaseRepository implements Repository {
   }
 
   async clock(staffId: Id, action: ClockAction): Promise<TimeEntry> {
-    const row = await this.run(this.db.rpc("clock_staff", { p_staff_id: staffId, p_action: action }).single<TimeEntryRow>());
+    const row = (await this.run(this.db.rpc("clock_staff", { p_staff_id: staffId, p_action: action }))) as TimeEntryRow;
     return toTimeEntry(row);
   }
 
   async listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]> {
+    // Sesiones que se solapan con el rango; luego se quedan solo los eventos dentro de él.
     let q = this.db
       .from("time_entries")
-      .select("id, staff_id, action, at, correction_reason")
+      .select(TIME_SESSION_SELECT)
       .eq("restaurant_id", this.restaurantId)
-      .gte("at", range.from)
-      .lte("at", range.to);
+      .lte("clock_in", range.to)
+      .or(`clock_out.is.null,clock_out.gte.${range.from}`);
     if (range.staffId) q = q.eq("staff_id", range.staffId);
-    const rows = await this.run(q.order("at").returns<TimeEntryRow[]>());
-    return rows.map(toTimeEntry);
+    const rows = await this.run(q.order("clock_in").returns<TimeSessionRow[]>());
+    const from = Date.parse(range.from);
+    const to = Date.parse(range.to);
+    return sessionsToTimeEntries(rows).filter((e) => {
+      const at = Date.parse(e.at);
+      return at >= from && at <= to;
+    });
   }
 
   // ─── Dispositivos y QR ─────────────────────────────────────────────────────

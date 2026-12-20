@@ -1,0 +1,134 @@
+/**
+ * Prueba de punta a punta de SupabaseRepository contra una API PostgREST real con el esquema
+ * del proyecto (réplica + migración). Solo se ejecuta con TF_E2E_REST_URL y TF_E2E_JWT_SECRET
+ * (ver scripts/test-e2e-supabase.sh); sin ellas se omite.
+ */
+import { createHmac } from "node:crypto";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { describe, expect, it } from "vitest";
+import type { FloorElement } from "../../domain/types";
+import { RepositoryError } from "../Repository";
+import { SupabaseRepository } from "./SupabaseRepository";
+
+const URL_ = process.env.TF_E2E_REST_URL;
+const SECRET = process.env.TF_E2E_JWT_SECRET;
+
+const b64 = (v: object | Buffer) => (Buffer.isBuffer(v) ? v : Buffer.from(JSON.stringify(v))).toString("base64url");
+function jwt(claims: Record<string, unknown>): string {
+  const head = b64({ alg: "HS256", typ: "JWT" });
+  const body = b64({ role: "authenticated", exp: Math.floor(Date.now() / 1000) + 3600, ...claims });
+  return `${head}.${body}.${b64(createHmac("sha256", SECRET!).update(`${head}.${body}`).digest())}`;
+}
+const client = (claims: Record<string, unknown>): SupabaseClient =>
+  createClient(URL_!, "publishable-de-prueba", { accessToken: async () => jwt(claims) });
+
+const OWNER = { sub: "00000000-0000-0000-0000-0000000000a1", email: "dueno@bar-e2e.es" };
+const PHONE = { sub: "00000000-0000-0000-0000-0000000000d1", is_anonymous: true };
+
+describe.skipIf(!URL_ || !SECRET)("SupabaseRepository contra el esquema real (PostgREST)", () => {
+  it("recorre alta, plano, comanda, cobro, fichaje, cierre y QR", async () => {
+    // Alta del local con código de activación.
+    const ownerDb = client(OWNER);
+    const act = await ownerDb.rpc("activate_restaurant", {
+      p_code: "TF-E2E0-0001", p_name: "Bar E2E", p_owner_name: "Ana", p_manager_pin: "9182",
+    });
+    expect(act.error).toBeNull();
+    expect(act.data).toEqual(expect.objectContaining({ ok: true }));
+    const rid = (act.data as { restaurant_id: string }).restaurant_id;
+    const owner = new SupabaseRepository(ownerDb, rid, { linkBaseUrl: "https://turnofacil.es" });
+
+    const restaurant = await owner.updateSettings({ alertMinutes: 9, hasKitchenDisplay: true });
+    expect(restaurant).toMatchObject({ name: "Bar E2E", alertMinutes: 9 });
+
+    // Plano: dos mesas y una pared.
+    const [zone] = await owner.listZones();
+    const el = (label: string, shape: FloorElement["shape"], x: number): FloorElement => ({
+      id: `nuevo-${label}`, zoneId: zone.id, label, shape, style: "standard", seats: shape === "wall" ? 0 : 4,
+      xPct: x, yPct: 20, wPct: 12, hPct: 12, rotationDeg: 0, status: "free",
+    });
+    const floor = await owner.saveFloorLayout(zone.id, [el("M1", "square", 10), el("M2", "circle", 30), el("Pared", "wall", 60)]);
+    expect(floor.map((e) => e.label).sort()).toEqual(["M1", "M2", "Pared"]);
+    const m1 = floor.find((e) => e.label === "M1")!;
+    const m2 = floor.find((e) => e.label === "M2")!;
+
+    // Carta y equipo.
+    const cana = await owner.upsertMenuItem({ name: "Caña", category: "drinks", priceCents: 260, station: "bar" });
+    const bravas = await owner.upsertMenuItem({ name: "Bravas", category: "tapas", priceCents: 750, station: "kitchen" });
+    const carlos = await owner.upsertStaff({ fullName: "Carlos", role: "waiter" });
+    await owner.setStaffPin(carlos.id, "4821");
+    const staff = await owner.listStaff();
+    expect(staff.map((s) => s.fullName).sort()).toEqual(["Ana", "Carlos"]);
+
+    // QR impreso de sala: el móvil lo canjea (sesión anónima) y queda como camarero.
+    const printed = await owner.getPrintedLink("waiter");
+    expect(printed?.link.expiresAt).toBeNull();
+    const phoneDb = client(PHONE);
+    const redeem = await phoneDb.rpc("redeem_device_link", { p_token: printed!.token, p_label: "Móvil de Carlos" });
+    expect((redeem.data as { status: string }).status).toBe("bound");
+    const phone = new SupabaseRepository(phoneDb, rid);
+    expect((await phone.verifyPin("4821"))?.fullName).toBe("Carlos");
+    expect(await phone.verifyPin("0000")).toBeNull();
+
+    // Comanda: 2 cañas + 1 bravas; borrador, envío, KDS.
+    await phone.addLine(m1.id, cana.id, { staffId: carlos.id });
+    await phone.addLine(m1.id, cana.id, { staffId: carlos.id });
+    let ticket = await phone.addLine(m1.id, bravas.id, { note: "poco hechas", staffId: carlos.id });
+    expect(ticket.lines.map((l) => [l.name, l.qty, l.status, l.note])).toEqual([
+      ["Caña", 2, "draft", null],
+      ["Bravas", 1, "draft", "poco hechas"],
+    ]);
+    expect((await phone.listFloorElements(zone.id)).find((e) => e.id === m1.id)?.status).toBe("occupied");
+    await expect(phone.checkoutTable({ tableId: m1.id, method: "card", tipCents: 0 })).rejects.toThrow(/sin enviar/);
+    ticket = await phone.sendDraftLines(m1.id);
+    expect(ticket.lines.every((l) => l.status === "sent" && l.sentAt)).toBe(true);
+    expect(ticket.lastSentAt).not.toBeNull();
+    await expect(phone.setDraftLineQty(ticket.lines[0].id, 5)).rejects.toThrow(/ya se envió/);
+    await phone.markLineReady(ticket.lines[1].id);
+    await phone.reopenLine(ticket.lines[1].id);
+    await phone.markLineReady(ticket.lines[1].id);
+    expect((await phone.getOpenTicket(m1.id))?.lines.map((l) => l.status)).toEqual(["sent", "ready"]);
+
+    // Unión de mesas y cobro mixto con propina (lo deshace).
+    const group = await phone.createTableGroup([m1.id, m2.id]);
+    expect(group.memberIds).toEqual([m1.id, m2.id]);
+    const payment = await phone.checkoutTable({
+      tableId: m1.id, method: "mixed", tipCents: 130, cardCents: 1000, cashGivenCents: 500, staffId: carlos.id,
+      clientOpId: "op-e2e-1",
+    });
+    expect(payment).toMatchObject({ method: "mixed", subtotalCents: 1270, tipCents: 130, cardCents: 1000, cashCents: 400, totalCents: 1400, tableLabel: "M1" });
+    expect(await phone.listTableGroups()).toEqual([]);
+    expect(await phone.getOpenTicket(m1.id)).toBeNull();
+    expect(await phone.getCashSummary()).toMatchObject({ cardCents: 1000, cashCents: 400, tipsCents: 130, closedTables: 1 });
+
+    // Fichaje: entrada, pausa, reanudar, salida.
+    const t0 = new Date(Date.now() - 60_000).toISOString();
+    for (const a of ["in", "pause", "resume", "out"] as const) expect((await phone.clock(carlos.id, a)).action).toBe(a);
+    await expect(phone.clock(carlos.id, "out")).rejects.toThrow(/No se puede fichar/);
+    const entries = await phone.listTimeEntries({ from: t0, to: new Date(Date.now() + 60_000).toISOString(), staffId: carlos.id });
+    expect(entries.map((e) => e.action)).toEqual(["in", "pause", "resume", "out"]);
+
+    // El camarero no edita el plano ni cierra caja.
+    await expect(phone.deleteFloorElement(m2.id)).rejects.toBeInstanceOf(RepositoryError);
+    await expect(phone.closeShift("equal")).rejects.toThrow(/Solo el gerente/);
+
+    // Cierre de caja con reparto de propinas y caja nueva.
+    const closure = await owner.closeShift("equal");
+    expect(closure.allocations.reduce((s, a) => s + a.shareCents, 0)).toBe(130);
+    expect(closure.shift.closedAt).not.toBeNull();
+    expect(await owner.getCashSummary()).toMatchObject({ cardCents: 0, cashCents: 0, closedTables: 0 });
+
+    // Quitar del plano: M1 (con historial) se archiva, la pared se borra.
+    await owner.deleteFloorElement(m1.id);
+    await owner.saveFloorLayout(zone.id, (await owner.listFloorElements(zone.id)).filter((e) => e.label !== "Pared"));
+    expect((await owner.listFloorElements(zone.id)).map((e) => e.label)).toEqual(["M2"]);
+    expect(await owner.listShiftPayments(closure.shift.id)).toHaveLength(1);
+
+    // Dispositivos: el gerente ve el móvil y lo desconecta; el móvil pierde el acceso.
+    const devices = await owner.listDevices();
+    expect(devices.map((d) => [d.label, d.role, d.linkId])).toEqual([["Móvil de Carlos", "waiter", printed!.link.id]]);
+    const temp = await owner.createTemporaryLink({ role: "kitchen", label: "Tablet cocina", ttlMinutes: 60 });
+    expect((await owner.listDeviceLinks()).map((l) => l.id)).toContain(temp.link.id);
+    await owner.revokeDevice(devices[0].id);
+    await expect(phone.getRestaurant()).rejects.toBeInstanceOf(RepositoryError);
+  }, 30_000);
+});

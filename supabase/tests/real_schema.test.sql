@@ -53,7 +53,7 @@ select pg_temp.check((current_setting('tf.act')::jsonb ->> 'ok')::boolean, 'el c
 select set_config('tf.rid', current_setting('tf.act')::jsonb ->> 'restaurant_id', false);
 select pg_temp.check((select count(*) = 2 from public.zones where restaurant_id = current_setting('tf.rid')::uuid), 'el alta crea las zonas base');
 select pg_temp.check((select count(*) = 3 from public.device_links where restaurant_id = current_setting('tf.rid')::uuid and kind = 'printed' and revoked_at is null), 'el alta crea los 3 QR impresos (sala, cocina, gerente)');
-select pg_temp.check((select role = 'owner' from public.staff where id = (current_setting('tf.act')::jsonb ->> 'owner_staff_id')::uuid), 'el dueño queda en Equipo');
+select pg_temp.check((select role = 'owner' from public.staff_members where id = (current_setting('tf.act')::jsonb ->> 'owner_staff_id')::uuid), 'el dueño queda en Equipo');
 select pg_temp.check((select full_name from public.verify_staff_pin(current_setting('tf.rid')::uuid, '9182', true)) = 'Ana', 'el PIN inicial de gerente funciona');
 reset role;
 select pg_temp.check((select owner_email from public.restaurants where id = current_setting('tf.rid')::uuid) = 'diego@barlaesquina.es', 'el email de la cuenta queda como email del dueño');
@@ -62,17 +62,17 @@ select pg_temp.check((select public.activate_restaurant('TF-AAAA-0001', 'Otro ba
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
 select set_config('tf.zone', (select id::text from public.zones where restaurant_id = current_setting('tf.rid')::uuid and sort_order = 0), false);
 
-insert into public.floor_elements (restaurant_id, zone_id, label, shape, seats, x_pct, y_pct, w_pct, h_pct)
+insert into public.tables (restaurant_id, zone_id, label, shape, seats, x_pct, y_pct, w_pct, h_pct)
 values (current_setting('tf.rid')::uuid, current_setting('tf.zone')::uuid, 'M1', 'square', 4, 10, 10, 16, 18);
-select set_config('tf.m1', (select id::text from public.floor_elements where label = 'M1'), false);
+select set_config('tf.m1', (select id::text from public.tables where label = 'M1'), false);
 insert into public.menu_items (restaurant_id, name, category, price_cents, station)
 values (current_setting('tf.rid')::uuid, 'Caña', 'drinks', 260, 'bar'),
        (current_setting('tf.rid')::uuid, 'Bravas', 'tapas', 750, 'kitchen');
-insert into public.staff (restaurant_id, full_name, role) values
+insert into public.staff_members (restaurant_id, full_name, role) values
   (current_setting('tf.rid')::uuid, 'Carlos', 'waiter'),
   (current_setting('tf.rid')::uuid, 'Marta', 'waiter');
-select set_config('tf.carlos', (select id::text from public.staff where full_name = 'Carlos'), false);
-select set_config('tf.marta', (select id::text from public.staff where full_name = 'Marta'), false);
+select set_config('tf.carlos', (select id::text from public.staff_members where full_name = 'Carlos'), false);
+select set_config('tf.marta', (select id::text from public.staff_members where full_name = 'Marta'), false);
 select public.set_staff_pin(current_setting('tf.carlos')::uuid, '1234');
 select pg_temp.expect_error($$ select public.set_staff_pin(current_setting('tf.marta')::uuid, '1234') $$, '%ya lo usa%');
 select pg_temp.expect_error($$ select public.set_staff_pin(current_setting('tf.marta')::uuid, '12a4') $$, '%4 dígitos%');
@@ -80,7 +80,7 @@ select public.set_staff_pin(current_setting('tf.marta')::uuid, '5678');
 select pg_temp.check((select role from public.tf_my_restaurants()) = 'owner', 'el creador del local es owner');
 
 select set_config('tf.token', (select token from public.rotate_printed_link(current_setting('tf.rid')::uuid, 'waiter', false)), false);
-select pg_temp.check((select count(*) = 1 from public.device_links where kind = 'printed' and role = 'waiter' and revoked_at is null and expires_at is null), 'el gerente renueva el QR impreso de sala (sin caducidad)');
+select pg_temp.check((select count(*) = 1 from public.device_links where kind = 'printed' and role = 'waiter' and revoked_at is null and expires_at = 'infinity'), 'el gerente renueva el QR impreso de sala (sin caducidad)');
 select pg_temp.check((select token from public.get_printed_link(current_setting('tf.rid')::uuid, 'waiter')) = current_setting('tf.token'), 'el gerente puede volver a ver el QR impreso para reimprimirlo');
 select pg_temp.expect_error($$ select token_hash from public.device_links $$, '%permission denied%');
 select pg_temp.expect_error($$ select printed_token from public.device_links $$, '%permission denied%');
@@ -91,34 +91,35 @@ select pg_temp.expect_error($$ select public.tf_revoke_devices_of_links('{}') $$
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000b","email":"b@chiringuito.es"}', false);
 select public.activate_restaurant('TF-BBBB-0002', 'Chiringuito B', 'Bea', '8271');
 select pg_temp.check((select count(*) = 1 from public.restaurants), 'B solo ve su propio local');
-select pg_temp.check((select count(*) = 0 from public.floor_elements), 'B no ve el plano de A');
-select pg_temp.check((select count(*) = 0 from public.staff where restaurant_id = current_setting('tf.rid')::uuid), 'B no ve el equipo de A');
+select pg_temp.check((select count(*) = 0 from public.tables), 'B no ve el plano de A');
+select pg_temp.check((select count(*) = 0 from public.staff_members where restaurant_id = current_setting('tf.rid')::uuid), 'B no ve el equipo de A');
 select pg_temp.expect_error($$ select * from public.verify_staff_pin(current_setting('tf.rid')::uuid, '1234') $$, '%Sin acceso%');
 select pg_temp.expect_error($$ select public.checkout_table(current_setting('tf.m1')::uuid, 'card', 0, 260, 0) $$, '%Mesa no encontrada%');
 select pg_temp.expect_error($$ select public.close_shift(current_setting('tf.rid')::uuid, 'hours', '[]') $$, '%Solo el gerente%');
-update public.floor_elements set status = 'cleaning' where id = current_setting('tf.m1')::uuid;
-select pg_temp.expect_error($$ insert into public.floor_elements (restaurant_id, zone_id, label, shape, x_pct, y_pct, w_pct, h_pct) values (current_setting('tf.rid')::uuid, current_setting('tf.zone')::uuid, 'X', 'square', 1, 1, 5, 5) $$, '%row-level security%');
+update public.tables set status = 'cleaning' where id = current_setting('tf.m1')::uuid;
+select pg_temp.expect_error($$ insert into public.tables (restaurant_id, zone_id, label, shape, x_pct, y_pct, w_pct, h_pct) values (current_setting('tf.rid')::uuid, current_setting('tf.zone')::uuid, 'X', 'square', 1, 1, 5, 5) $$, '%row-level security%');
 
 -- ── Móvil sin vincular: sin acceso; luego canjea el QR ──────────────────────
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
-select pg_temp.check((select count(*) = 0 from public.floor_elements), 'un móvil sin vincular no ve nada');
+select pg_temp.check((select count(*) = 0 from public.tables), 'un móvil sin vincular no ve nada');
 select pg_temp.expect_error($$ select public.redeem_device_link('token-falso') $$, '%ya no es válido%');
 select public.redeem_device_link(current_setting('tf.token'), 'Móvil de Carlos');
 select pg_temp.check((select role from public.tf_my_restaurants()) = 'waiter', 'el móvil queda vinculado como camarero');
-select pg_temp.check((select status from public.floor_elements where id = current_setting('tf.m1')::uuid) = 'free', 'B no pudo cambiar el estado de la mesa de A');
+select pg_temp.check((select status from public.tables where id = current_setting('tf.m1')::uuid) = 'free', 'B no pudo cambiar el estado de la mesa de A');
 
 -- PIN validado en servidor, sin acceso al hash
 select pg_temp.check((select full_name from public.verify_staff_pin(current_setting('tf.rid')::uuid, '1234')) = 'Carlos', 'PIN correcto identifica al camarero');
 select pg_temp.check((select count(*) = 0 from public.verify_staff_pin(current_setting('tf.rid')::uuid, '0000')), 'PIN incorrecto no identifica a nadie');
-select pg_temp.expect_error($$ select pin_hash from public.staff $$, '%permission denied%');
+select pg_temp.expect_error($$ select pin_hash from public.staff_members $$, '%permission denied%');
 select pg_temp.expect_error($$ select public.set_staff_pin(current_setting('tf.carlos')::uuid, '9999') $$, '%Solo el gerente%');
 
 -- Camarero: cambia estados pero no edita ni borra el plano
-update public.floor_elements set status = 'occupied' where id = current_setting('tf.m1')::uuid;
-select pg_temp.check((select status from public.floor_elements where id = current_setting('tf.m1')::uuid) = 'occupied', 'el camarero cambia el estado de la mesa');
-select pg_temp.expect_error($$ update public.floor_elements set x_pct = 50 where id = current_setting('tf.m1')::uuid $$, '%Solo el gerente puede editar el plano%');
-delete from public.floor_elements where id = current_setting('tf.m1')::uuid;
-select pg_temp.check((select count(*) = 1 from public.floor_elements), 'el camarero no puede borrar mesas');
+update public.tables set status = 'occupied' where id = current_setting('tf.m1')::uuid;
+select pg_temp.check((select status from public.tables where id = current_setting('tf.m1')::uuid) = 'occupied', 'el camarero cambia el estado de la mesa');
+select pg_temp.expect_error($$ update public.tables set x_pct = 50 where id = current_setting('tf.m1')::uuid $$, '%Solo el gerente puede editar el plano%');
+select pg_temp.expect_error($$ delete from public.tables where id = current_setting('tf.m1')::uuid $$, '%permission denied%');
+select pg_temp.expect_error($$ select public.delete_floor_elements(array[current_setting('tf.m1')::uuid]) $$, '%Solo el gerente%');
+select pg_temp.check((select count(*) = 1 from public.tables), 'el camarero no puede borrar mesas');
 select pg_temp.expect_error($$ select * from public.create_temporary_link(current_setting('tf.rid')::uuid, 'waiter', 'x', 60) $$, '%Solo el gerente%');
 select pg_temp.expect_error($$ select * from public.rotate_printed_link(current_setting('tf.rid')::uuid, 'waiter', true) $$, '%Solo el gerente%');
 select pg_temp.expect_error($$ select * from public.get_printed_link(current_setting('tf.rid')::uuid, 'waiter') $$, '%Solo el gerente%');
@@ -126,17 +127,17 @@ select pg_temp.check((select device_link_id is not null from public.bound_device
 select pg_temp.check((select count(*) = 0 from public.device_links), 'el camarero no ve los enlaces de vinculación');
 
 -- Comanda: 2 cañas + 1 bravas = 1270
-insert into public.tickets (restaurant_id, table_id, waiter_staff_id)
+insert into public.orders (restaurant_id, table_id, opened_by_staff_id)
 values (current_setting('tf.rid')::uuid, current_setting('tf.m1')::uuid, current_setting('tf.carlos')::uuid);
-select set_config('tf.ticket', (select id::text from public.tickets where status = 'open'), false);
-insert into public.ticket_lines (restaurant_id, ticket_id, menu_item_id, name, price_cents, qty, station)
+select set_config('tf.ticket', (select id::text from public.orders where status = 'open'), false);
+insert into public.order_items (restaurant_id, order_id, menu_item_id, title, unit_price_cents, qty, station)
 select current_setting('tf.rid')::uuid, current_setting('tf.ticket')::uuid, id, name, price_cents, case name when 'Caña' then 2 else 1 end, station
   from public.menu_items where restaurant_id = current_setting('tf.rid')::uuid;
-select pg_temp.expect_error($$ insert into public.tickets (restaurant_id, table_id) values (current_setting('tf.rid')::uuid, current_setting('tf.m1')::uuid) $$, '%duplicate key%');
+select pg_temp.expect_error($$ insert into public.orders (restaurant_id, table_id) values (current_setting('tf.rid')::uuid, current_setting('tf.m1')::uuid) $$, '%duplicate key%');
 select pg_temp.expect_error($$ select public.checkout_table(current_setting('tf.m1')::uuid, 'card', 0, 1270, 0) $$, '%sin enviar%');
-update public.ticket_lines set status = 'sent', sent_at = now() where ticket_id = current_setting('tf.ticket')::uuid;
-select pg_temp.expect_error($$ update public.ticket_lines set qty = 9 where ticket_id = current_setting('tf.ticket')::uuid $$, '%ya se envió%');
-update public.ticket_lines set status = 'ready', ready_at = now() where ticket_id = current_setting('tf.ticket')::uuid;
+update public.order_items set sent_at = now() where order_id = current_setting('tf.ticket')::uuid;
+select pg_temp.expect_error($$ update public.order_items set qty = 9 where order_id = current_setting('tf.ticket')::uuid $$, '%ya se envió%');
+update public.order_items set status = 'ready', ready_at = now() where order_id = current_setting('tf.ticket')::uuid;
 
 -- Carta: el camarero no la modifica
 select pg_temp.expect_error($$ insert into public.menu_items (restaurant_id, name, category, price_cents, station) values (current_setting('tf.rid')::uuid, 'Gratis', 'drinks', 0, 'bar') $$, '%row-level security%');
@@ -145,25 +146,33 @@ select pg_temp.check((select price_cents from public.menu_items where name = 'Ca
 
 -- El gerente no puede borrar una mesa con comanda abierta
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
-select pg_temp.expect_error($$ delete from public.floor_elements where id = current_setting('tf.m1')::uuid $$, '%comanda abierta%');
+select pg_temp.expect_error($$ select public.delete_floor_elements(array[current_setting('tf.m1')::uuid]) $$, '%comanda abierta%');
 
 -- Cobro (como camarero)
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
 select pg_temp.expect_error($$ select public.checkout_table(current_setting('tf.m1')::uuid, 'card', 0, 1000, 0) $$, '%no cuadra%');
 select pg_temp.expect_error($$ select public.checkout_table(current_setting('tf.m1')::uuid, 'card', 0, 1000, 270) $$, '%no cuadra%');
-select pg_temp.expect_error($$ insert into public.payments (restaurant_id, shift_id, table_label, method, subtotal_cents, total_cents, card_cents) select restaurant_id, id, 'M1', 'card', 1, 1, 1 from public.shifts $$, '%row-level security%');
-select public.checkout_table(current_setting('tf.m1')::uuid, 'mixed', 130, 1000, 400, current_setting('tf.carlos')::uuid);
-select pg_temp.check((select total_cents = 1400 and subtotal_cents = 1270 and tip_cents = 130 from public.payments), 'pago registrado con subtotal calculado en servidor');
-select pg_temp.check((select status from public.floor_elements where id = current_setting('tf.m1')::uuid) = 'cleaning', 'tras cobrar, la mesa queda por limpiar');
-select pg_temp.check((select count(*) = 0 from public.tickets where status = 'open'), 'la comanda queda cerrada');
+select pg_temp.expect_error($$ insert into public.payments (restaurant_id, cash_shift_id, order_id, method, amount_cents) select current_setting('tf.rid')::uuid, (select id from public.current_shift(current_setting('tf.rid')::uuid)), current_setting('tf.ticket')::uuid, 'card', 1 $$, '%permission denied%');
+select set_config('tf.pay', public.checkout_table(current_setting('tf.m1')::uuid, 'mixed', 130, 1000, 400, current_setting('tf.carlos')::uuid, 'op-1')::text, false);
+select pg_temp.check((select total_cents = 1400 and subtotal_cents = 1270 and tip_cents = 130 and card_cents = 1000 and cash_cents = 400 and method = 'mixed' and table_label = 'M1' from public.tf_checkouts), 'pago registrado con subtotal calculado en servidor');
+select pg_temp.check((select count(*) = 2 from public.payments where checkout_id = (current_setting('tf.pay')::jsonb ->> 'id')::uuid), 'el cobro mixto son 2 filas (tarjeta y efectivo) con el mismo checkout_id');
+select pg_temp.check((select sum(amount_cents) = 1400 and sum(tip_cents) = 130 from public.payments), 'los importes por método suman el total con propina');
+select pg_temp.check((select public.checkout_table(current_setting('tf.m1')::uuid, 'mixed', 130, 1000, 400, current_setting('tf.carlos')::uuid, 'op-1') ->> 'id') = current_setting('tf.pay')::jsonb ->> 'id', 'repetir el cobro con el mismo client_op_id (cola offline) no cobra dos veces');
+select pg_temp.check((select count(*) = 2 from public.payments), 'sigue habiendo un solo cobro');
+select pg_temp.check((select status from public.tables where id = current_setting('tf.m1')::uuid) = 'cleaning', 'tras cobrar, la mesa queda por limpiar');
+select pg_temp.check((select count(*) = 0 from public.orders where status = 'open'), 'la comanda queda cerrada');
 
 -- Fichajes
 select public.clock_staff(current_setting('tf.carlos')::uuid, 'in');
 select pg_temp.expect_error($$ select public.clock_staff(current_setting('tf.carlos')::uuid, 'in') $$, '%No se puede fichar%');
 select public.clock_staff(current_setting('tf.carlos')::uuid, 'pause');
+select pg_temp.check((select paused_at is not null from public.time_entries), 'la pausa queda marcada en la sesión');
 select public.clock_staff(current_setting('tf.carlos')::uuid, 'resume');
-select pg_temp.check((select count(*) = 3 from public.time_entries), 'secuencia de fichaje válida');
-select pg_temp.expect_error($$ insert into public.time_entries (restaurant_id, staff_id, action) values (current_setting('tf.rid')::uuid, current_setting('tf.carlos')::uuid, 'out') $$, '%row-level security%');
+select pg_temp.check((select count(*) = 1 and bool_and(clock_out is null and paused_at is null) from public.time_entries), 'entrada, pausa y reanudar son una sola sesión abierta');
+select pg_temp.check((select count(*) = 1 and bool_and(ended_at is not null) from public.time_entry_breaks), 'la pausa queda con su hora de inicio y fin');
+select pg_temp.check((select public.clock_staff(current_setting('tf.carlos')::uuid, 'out') ->> 'action') = 'out', 'salida devuelve el evento');
+select pg_temp.check((select clock_out is not null from public.time_entries), 'la salida cierra la sesión');
+select pg_temp.expect_error($$ insert into public.time_entries (restaurant_id, staff_id) values (current_setting('tf.rid')::uuid, current_setting('tf.carlos')::uuid) $$, '%permission denied%');
 
 -- Cierre de turno
 select pg_temp.expect_error($$ select public.close_shift(current_setting('tf.rid')::uuid, 'hours', '[]') $$, '%Solo el gerente%');
@@ -172,19 +181,23 @@ select pg_temp.expect_error(format($$ select public.close_shift(current_setting(
 select public.close_shift(current_setting('tf.rid')::uuid, 'hours',
   format('[{"staffId":"%s","shareCents":130},{"staffId":"%s","shareCents":0}]', current_setting('tf.carlos'), current_setting('tf.marta'))::jsonb);
 select pg_temp.check((select share_cents from public.tip_allocations) = 130, 'reparto de propinas guardado');
-select pg_temp.check((select count(*) = 1 from public.shifts where closed_at is null and restaurant_id = current_setting('tf.rid')::uuid), 'se abre un turno nuevo');
-select pg_temp.check((select count(*) = 0 from public.payments p join public.shifts s on s.id = p.shift_id where s.closed_at is null and s.restaurant_id = current_setting('tf.rid')::uuid), 'el turno nuevo empieza sin cobros');
+select pg_temp.check((select count(*) = 1 from public.cash_shifts where closed_at is null and restaurant_id = current_setting('tf.rid')::uuid), 'se abre un turno nuevo');
+select pg_temp.check((select count(*) = 0 from public.payments p join public.cash_shifts s on s.id = p.cash_shift_id where s.closed_at is null and s.restaurant_id = current_setting('tf.rid')::uuid), 'el turno nuevo empieza sin cobros');
 
 -- Carta: el gerente cambia precios y quita productos sin alterar lo ya cobrado
 update public.menu_items set price_cents = 300 where name = 'Caña';
-select pg_temp.check((select price_cents from public.ticket_lines where name = 'Caña') = 260, 'cambiar el precio no altera lo ya pedido');
+select pg_temp.check((select unit_price_cents from public.order_items where title = 'Caña') = 260, 'cambiar el precio no altera lo ya pedido');
 delete from public.menu_items where name = 'Caña';
-select pg_temp.check((select menu_item_id is null and price_cents = 260 from public.ticket_lines where name = 'Caña'), 'quitar un producto conserva la línea con su precio');
+select pg_temp.check((select menu_item_id is null and unit_price_cents = 260 from public.order_items where title = 'Caña'), 'quitar un producto conserva la línea con su precio');
 select pg_temp.expect_error($$ insert into public.menu_items (restaurant_id, name, category, price_cents, station) values (current_setting('tf.rid')::uuid, 'BRAVAS', 'tapas', 100, 'kitchen') $$, '%duplicate key%');
 
--- Ahora sí se puede borrar la mesa
-delete from public.floor_elements where id = current_setting('tf.m1')::uuid;
-select pg_temp.check(not exists (select 1 from public.floor_elements where id = current_setting('tf.m1')::uuid), 'el gerente borra una mesa sin comanda abierta');
+-- Ahora sí se puede quitar la mesa: como tiene cobros, se archiva (no se pierde el historial).
+insert into public.tables (restaurant_id, zone_id, label, shape, x_pct, y_pct, w_pct, h_pct)
+values (current_setting('tf.rid')::uuid, current_setting('tf.zone')::uuid, 'Pared', 'wall', 0, 0, 40, 2);
+select public.delete_floor_elements(array[current_setting('tf.m1')::uuid, (select id from public.tables where label = 'Pared')]);
+select pg_temp.check((select archived_at is not null from public.tables where id = current_setting('tf.m1')::uuid), 'una mesa con historial se archiva');
+select pg_temp.check(not exists (select 1 from public.tables where label = 'Pared'), 'un elemento sin historial se borra');
+select pg_temp.check((select count(*) = 2 from public.payments), 'los cobros de la mesa archivada se conservan');
 
 -- ── Renovación de QR y revocación ───────────────────────────────────────────
 -- Renovar SIN desconectar: el papel viejo deja de valer, el móvil sigue funcionando.
@@ -200,7 +213,10 @@ select pg_temp.check((select role from public.tf_my_restaurants()) = 'waiter', '
 -- Enlace temporal caducado
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
 select set_config('tf.tmp', (select token from public.create_temporary_link(current_setting('tf.rid')::uuid, 'kitchen', 'Tablet nueva', 30)), false);
+select pg_temp.expect_error($$ update public.device_links set expires_at = now() + interval '1 year' $$, '%permission denied%');
+reset role;
 update public.device_links set expires_at = now() - interval '1 minute' where kind = 'temporary';
+set role authenticated;
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000f","is_anonymous":true}', false);
 select pg_temp.expect_error($$ select public.redeem_device_link(current_setting('tf.tmp')) $$, '%caducado%');
 
@@ -213,13 +229,13 @@ select pg_temp.check(
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
 select pg_temp.check((select count(*) = 0 from public.restaurants), 'un dispositivo revocado pierde el acceso');
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000e","is_anonymous":true}', false);
-select pg_temp.check((select count(*) = 0 from public.floor_elements), 'el otro móvil revocado tampoco ve el plano');
+select pg_temp.check((select count(*) = 0 from public.tables), 'el otro móvil revocado tampoco ve el plano');
 
 -- ── QR de gerente con segunda barrera ───────────────────────────────────────
 -- C = portátil de oficina que escanea el QR de gerente; 9 = alguien que intenta colarse.
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
-insert into public.staff (restaurant_id, full_name, role) values (current_setting('tf.rid')::uuid, 'Diego', 'manager');
-select public.set_staff_pin((select id from public.staff where full_name = 'Diego'), '4567');
+insert into public.staff_members (restaurant_id, full_name, role) values (current_setting('tf.rid')::uuid, 'Diego', 'manager');
+select public.set_staff_pin((select id from public.staff_members where full_name = 'Diego'), '4567');
 select set_config('tf.mtoken', (select token from public.rotate_printed_link(current_setting('tf.rid')::uuid, 'manager', false)), false);
 select pg_temp.expect_error($$ select * from public.create_temporary_link(current_setting('tf.rid')::uuid, 'manager', 'x', 60) $$, '%QR de gerente%');
 select pg_temp.expect_error($$ select owner_email from public.restaurants $$, '%permission denied%');
@@ -300,7 +316,7 @@ select set_config('tf.req6', (select public.redeem_device_link(current_setting('
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
 select public.rotate_printed_link(current_setting('tf.rid')::uuid, 'manager', false);
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000006","is_anonymous":true}', false);
-select pg_temp.expect_error($$ select public.confirm_manager_binding(current_setting('tf.req6')::uuid, '000000') $$, '%ya no es válido%');
+select pg_temp.expect_error($$ select public.confirm_manager_binding(current_setting('tf.req6')::uuid, '000000') $$, '%ya está resuelta%');
 select pg_temp.expect_error($$ select public.redeem_device_link(current_setting('tf.mtoken'), 'Otra vez') $$, '%ya no es válido%');
 
 -- ── Sin sesión (anon) ───────────────────────────────────────────────────────

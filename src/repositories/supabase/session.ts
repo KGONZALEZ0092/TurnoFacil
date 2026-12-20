@@ -57,7 +57,7 @@ export async function listMyRestaurants(db: SupabaseClient): Promise<RestaurantA
 /** Latido periódico del dispositivo (última conexión y batería en el panel del gerente). */
 export async function sendDeviceHeartbeat(db: SupabaseClient, battery?: { pct: number; charging: boolean }): Promise<void> {
   await db.rpc("device_heartbeat", {
-    p_battery_pct: battery ? Math.round(battery.pct) : null,
+    p_battery_level: battery ? Math.round(battery.pct) : null,
     p_charging: battery?.charging ?? null,
   });
 }

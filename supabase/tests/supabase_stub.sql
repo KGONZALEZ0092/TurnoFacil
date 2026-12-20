@@ -1,8 +1,11 @@
 -- Stub mínimo de Supabase para probar migraciones en un Postgres local
 -- (solo para tests; en Supabase real todo esto ya existe).
-create role anon nologin;
-create role authenticated nologin;
-create role service_role nologin bypassrls;
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if;
+  if not exists (select 1 from pg_roles where rolname = 'authenticated') then create role authenticated nologin; end if;
+  if not exists (select 1 from pg_roles where rolname = 'service_role') then create role service_role nologin bypassrls; end if;
+end $$;
 create schema auth;
 create schema extensions;
 create table auth.users (id uuid primary key, is_anonymous boolean not null default false);

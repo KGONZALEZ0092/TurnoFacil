@@ -3,9 +3,8 @@
 Extraído de la API REST (OpenAPI) del proyecto: **solo estructura**, sin datos.
 Es el esquema que ya existe en producción y al que debe adaptarse `SupabaseRepository`.
 
-> ⚠️ `supabase/draft/20261220000000_init.sql` es una propuesta anterior que **choca**
-> con este esquema (crea `restaurants`, `zones`, `payments`… que ya existen).
-> No aplicarla tal cual: sirve como referencia de RLS/RPC para una migración aditiva.
+> Lo que añade TurnoFácil va en `supabase/migrations/20261220120000_turnofacil_sobre_esquema_existente.sql`
+> (aditiva: no borra ni renombra nada). Ver «Cómo encaja TurnoFácil» al final.
 
 Observaciones:
 - Ni siquiera `service_role` tiene `SELECT` en las tablas (permisos revocados a nivel de tabla):
@@ -232,3 +231,36 @@ Notación: `col:tipo` · `?` = opcional · `PK`/`FK` · `=valor` por defecto.
 - `unlock_kiosk_rpc(p_device_key?, p_reason?, p_restaurant_id)`
 - `verify_staff_pin_and_autoclock_rpc(p_device_key?, p_pin, p_restaurant_id)`
 - `verify_staff_pin_rpc(p_device_key?, p_pin, p_restaurant_id)`
+
+## Cómo encaja TurnoFácil (migración aditiva)
+
+Antes de tocar nada, la migración comprueba columnas, restricciones `CHECK`, datos (una comanda
+abierta por mesa, una caja abierta por local) y nombres de función. Si algo no encaja, **aborta sin
+aplicar nada** y lista los problemas. Todo va en una transacción.
+
+| Concepto del dominio | Tablas reales | Notas |
+|---|---|---|
+| Plano | `tables` (+ `style`, `created_at`, `archived_at`) | Las mesas con historial se **archivan** (`delete_floor_elements`). |
+| Uniones de mesas | `table_groups` | Se deshacen borrando la fila (al cobrar o a mano). |
+| Carta | `menu_items` (nueva) | `order_items.menu_item_id` opcional; la línea copia `title` y precio. |
+| Comanda | `orders` + `order_items` (+ `sent_at`, `menu_item_id`) | `sent_at` nulo = borrador; `status` `pending` = enviada, `ready` = lista. |
+| Cobro | `payments` (+ `checkout_id`, `table_label`, `staff_id`) | Un cobro mixto = una fila por método con el mismo `checkout_id`; la propina va en la primera. Vista `tf_checkouts` lo agrupa. `client_op_id` evita cobros dobles (cola offline). |
+| Caja | `cash_shifts` (+ `tip_split_mode`, `closed_by`) + `tip_allocations` (nueva) | `close_shift` comprueba que el reparto cuadra al céntimo. |
+| Ajustes | `restaurants` (+ `alert_minutes`, `has_kitchen_display`, `tip_split_mode`, `owner_email`) | |
+| Equipo | `staff_members` (`hourly_tip_weight` = peso) | `pin_hash` (bcrypt) nunca sale del servidor. |
+| Fichajes | `time_entries` (sesiones) + `time_entry_breaks` (nueva) | El cliente las convierte en eventos entrada/pausa/reanudar/salida. |
+| PIN | `pin_auth_attempts` (`device_key = 'turnofacil'`) | 5 fallos seguidos → 15 min de bloqueo. |
+| QR y dispositivos | `device_links` (+ `kind`, `printed_token`, `used_at`), `bound_devices` (+ `auth_user_id`, `manager_unlocked_until`) | QR impresos con `expires_at = 'infinity'`. |
+| QR de gerente | `manager_bind_requests`, `email_outbox` (nuevas) | Código de 6 dígitos al email del dueño o aprobación de un gerente. |
+| Alta | `activation_codes`, `activation_attempts` (nuevas) | Solo se guarda el hash del código. |
+
+Funciones nuevas (no tocan las `*_rpc` existentes): `activate_restaurant`, `verify_staff_pin`,
+`lock_device_session`, `set_staff_pin`, `clock_staff`, `current_shift`, `checkout_table`,
+`close_shift`, `delete_floor_elements`, `create_temporary_link`, `rotate_printed_link`,
+`get_printed_link`, `revoke_device_link`, `redeem_device_link`, `confirm_manager_binding`,
+`get_manager_bind_request`, `decide_manager_bind_request`, `device_heartbeat`, y los permisos
+`tf_role`, `tf_is_member`, `tf_is_manager`, `tf_my_restaurants`. Políticas RLS nuevas con prefijo `tf_`.
+
+**Pendiente de revisar en el proyecto real** (no visible por la API): las políticas RLS que ya
+existan (si alguna permite todas las filas, la migración lo avisa) y si las funciones `*_rpc`
+existentes siguen siendo necesarias.
