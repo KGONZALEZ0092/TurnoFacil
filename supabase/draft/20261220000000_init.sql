@@ -108,6 +108,7 @@ create table public.menu_items (
   sort_order integer not null default 0,
   unique (restaurant_id, id)
 );
+create unique index menu_items_unique_name on public.menu_items (restaurant_id, category, lower(name));
 
 create table public.staff (
   id uuid primary key default gen_random_uuid(),
@@ -155,7 +156,8 @@ create table public.ticket_lines (
   ready_at timestamptz,
   created_at timestamptz not null default now(),
   foreign key (restaurant_id, ticket_id) references public.tickets (restaurant_id, id) on delete cascade,
-  foreign key (restaurant_id, menu_item_id) references public.menu_items (restaurant_id, id)
+  -- Si el gerente quita el producto de la carta, la línea conserva nombre y precio.
+  foreign key (restaurant_id, menu_item_id) references public.menu_items (restaurant_id, id) on delete set null (menu_item_id)
 );
 create index ticket_lines_ticket_idx on public.ticket_lines (ticket_id);
 
@@ -787,7 +789,7 @@ begin
     alter publication supabase_realtime add table
       public.restaurants, public.floor_elements, public.table_groups,
       public.tickets, public.ticket_lines, public.payments, public.shifts,
-      public.staff, public.time_entries, public.bound_devices;
+      public.staff, public.time_entries, public.bound_devices, public.menu_items;
   end if;
 end;
 $$;

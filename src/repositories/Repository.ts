@@ -25,6 +25,7 @@ import type {
   TipSplitMode,
   Zone,
 } from "../domain/types";
+import type { MenuItemInput } from "../domain/menu";
 
 /**
  * Contrato único de acceso a datos. La UI solo habla con esta interfaz, así
@@ -55,8 +56,15 @@ export interface Repository {
   createTableGroup(memberIds: Id[]): Promise<TableGroup>;
   dissolveTableGroup(groupId: Id): Promise<void>;
 
-  // Carta y comandas
-  listMenuItems(): Promise<MenuItem[]>;
+  // Carta (alta/baja/precios: solo gerente)
+  /** Carta para pedir: solo productos disponibles. Con `includeUnavailable`, también los agotados (para el gerente). */
+  listMenuItems(opts?: { includeUnavailable?: boolean }): Promise<MenuItem[]>;
+  /** Crea o edita un producto. Cambiar el precio no afecta a lo ya pedido (las líneas guardan su precio). */
+  upsertMenuItem(input: MenuItemInput): Promise<MenuItem>;
+  /** Quita el producto de la carta. Las comandas que ya lo tenían lo conservan con su nombre y precio. */
+  deleteMenuItem(menuItemId: Id): Promise<void>;
+
+  // Comandas
   listOpenTickets(): Promise<Ticket[]>;
   getOpenTicket(tableId: Id): Promise<Ticket | null>;
   /** Añade una unidad del producto como borrador (agrupa con un borrador igual). Marca la mesa como ocupada. */
@@ -127,7 +135,8 @@ export type ChangedEntity =
   | "shift"
   | "staff"
   | "time_entries"
-  | "devices";
+  | "devices"
+  | "menu";
 
 export type ChangeListener = (entity: ChangedEntity) => void;
 

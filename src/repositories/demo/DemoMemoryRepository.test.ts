@@ -124,3 +124,53 @@ describe("DemoMemoryRepository", () => {
     expect((await repo.listFloorElements())[0].label).not.toBe("HACKED");
   });
 });
+
+describe("DemoMemoryRepository · carta", () => {
+  let repo: DemoMemoryRepository;
+  beforeEach(() => {
+    repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => NOW });
+  });
+
+  it("añade un producto y aparece en la carta para pedir", async () => {
+    const changes: string[] = [];
+    repo.subscribe((e) => changes.push(e));
+    const item = await repo.upsertMenuItem({ name: "  Vermut   de grifo ", category: "drinks", priceCents: 350, station: "bar" });
+    expect(item).toMatchObject({ name: "Vermut de grifo", active: true, sortOrder: 4 });
+    expect((await repo.listMenuItems()).map((m) => m.name)).toContain("Vermut de grifo");
+    expect(changes).toContain("menu");
+  });
+
+  it("valida nombre, precio y duplicados", async () => {
+    await expect(repo.upsertMenuItem({ name: " ", category: "drinks", priceCents: 100, station: "bar" })).rejects.toMatchObject({ code: "invalid" });
+    await expect(repo.upsertMenuItem({ name: "Caro", category: "drinks", priceCents: 250_000, station: "bar" })).rejects.toMatchObject({ code: "invalid" });
+    await expect(repo.upsertMenuItem({ name: "Gratis", category: "drinks", priceCents: 1.5, station: "bar" })).rejects.toMatchObject({ code: "invalid" });
+    await expect(repo.upsertMenuItem({ name: "caña estrella", category: "drinks", priceCents: 300, station: "bar" })).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it("cambiar el precio no altera lo ya pedido, pero sí lo que se pida después", async () => {
+    await repo.addLine("m3", "d1");
+    const caña = (await repo.listMenuItems()).find((m) => m.id === "d1")!;
+    await repo.upsertMenuItem({ ...caña, priceCents: 300 });
+    let ticket = await repo.getOpenTicket("m3");
+    expect(ticket!.lines[0].priceCents).toBe(260);
+    await repo.sendDraftLines("m3");
+    ticket = await repo.addLine("m3", "d1");
+    expect(ticket.lines.map((l) => l.priceCents)).toEqual([260, 300]);
+  });
+
+  it("agotado: desaparece de la carta para pedir pero el gerente lo sigue viendo", async () => {
+    const croquetas = (await repo.listMenuItems()).find((m) => m.id === "f2")!;
+    await repo.upsertMenuItem({ ...croquetas, active: false });
+    expect((await repo.listMenuItems()).some((m) => m.id === "f2")).toBe(false);
+    expect((await repo.listMenuItems({ includeUnavailable: true })).find((m) => m.id === "f2")?.active).toBe(false);
+    await expect(repo.addLine("m3", "f2")).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("quitar un producto conserva las comandas abiertas que lo tenían", async () => {
+    await repo.deleteMenuItem("f1"); // Patatas Bravas, pedidas en M1
+    expect((await repo.listMenuItems({ includeUnavailable: true })).some((m) => m.id === "f1")).toBe(false);
+    const m1 = await repo.getOpenTicket("m1");
+    expect(m1!.lines.find((l) => l.name === "Patatas Bravas")).toMatchObject({ priceCents: 750, menuItemId: null });
+    await expect(repo.checkoutTable({ tableId: "m1", method: "card", tipCents: 0 })).resolves.toMatchObject({ subtotalCents: 1270 });
+  });
+});

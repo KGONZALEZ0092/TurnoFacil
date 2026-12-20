@@ -101,6 +101,11 @@ update public.ticket_lines set status = 'sent', sent_at = now() where ticket_id 
 select pg_temp.expect_error($$ update public.ticket_lines set qty = 9 where ticket_id = current_setting('tf.ticket')::uuid $$, '%ya se envió%');
 update public.ticket_lines set status = 'ready', ready_at = now() where ticket_id = current_setting('tf.ticket')::uuid;
 
+-- Carta: el camarero no la modifica
+select pg_temp.expect_error($$ insert into public.menu_items (restaurant_id, name, category, price_cents, station) values (current_setting('tf.rid')::uuid, 'Gratis', 'drinks', 0, 'bar') $$, '%row-level security%');
+update public.menu_items set price_cents = 1 where restaurant_id = current_setting('tf.rid')::uuid;
+select pg_temp.check((select price_cents from public.menu_items where name = 'Caña') = 260, 'el camarero no puede cambiar precios');
+
 -- El gerente no puede borrar una mesa con comanda abierta
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
 select pg_temp.expect_error($$ delete from public.floor_elements where id = current_setting('tf.m1')::uuid $$, '%comanda abierta%');
@@ -132,6 +137,13 @@ select public.close_shift(current_setting('tf.rid')::uuid, 'hours',
 select pg_temp.check((select share_cents from public.tip_allocations) = 130, 'reparto de propinas guardado');
 select pg_temp.check((select count(*) = 1 from public.shifts where closed_at is null and restaurant_id = current_setting('tf.rid')::uuid), 'se abre un turno nuevo');
 select pg_temp.check((select count(*) = 0 from public.payments p join public.shifts s on s.id = p.shift_id where s.closed_at is null and s.restaurant_id = current_setting('tf.rid')::uuid), 'el turno nuevo empieza sin cobros');
+
+-- Carta: el gerente cambia precios y quita productos sin alterar lo ya cobrado
+update public.menu_items set price_cents = 300 where name = 'Caña';
+select pg_temp.check((select price_cents from public.ticket_lines where name = 'Caña') = 260, 'cambiar el precio no altera lo ya pedido');
+delete from public.menu_items where name = 'Caña';
+select pg_temp.check((select menu_item_id is null and price_cents = 260 from public.ticket_lines where name = 'Caña'), 'quitar un producto conserva la línea con su precio');
+select pg_temp.expect_error($$ insert into public.menu_items (restaurant_id, name, category, price_cents, station) values (current_setting('tf.rid')::uuid, 'BRAVAS', 'tapas', 100, 'kitchen') $$, '%duplicate key%');
 
 -- Ahora sí se puede borrar la mesa
 delete from public.floor_elements where id = current_setting('tf.m1')::uuid;

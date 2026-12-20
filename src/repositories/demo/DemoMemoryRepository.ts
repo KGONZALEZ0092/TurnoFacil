@@ -1,6 +1,7 @@
 import { computeSettlement, linesSubtotal, summarizePayments } from "../../domain/checkout";
 import { isServiceable, normalizeElement } from "../../domain/floor";
 import { distributeTips } from "../../domain/tips";
+import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { ALLOWED_CLOCK_ACTIONS, clockStateOf, workedHoursByStaff } from "../../domain/timeTracking";
 import type {
   BoundDevice,
@@ -74,7 +75,7 @@ export class DemoMemoryRepository implements Repository {
   /** Vuelve al estado inicial de la demo. */
   reset(): void {
     this.state = createDemoState(this.now());
-    (["restaurant", "floor", "groups", "tickets", "payments", "shift", "staff", "time_entries", "devices"] as const).forEach((e) =>
+    (["restaurant", "floor", "groups", "tickets", "payments", "shift", "staff", "time_entries", "devices", "menu"] as const).forEach((e) =>
       this.emit(e),
     );
   }
@@ -213,8 +214,56 @@ export class DemoMemoryRepository implements Repository {
 
   // ─── Carta y comandas ──────────────────────────────────────────────────────
 
-  async listMenuItems(): Promise<MenuItem[]> {
-    return clone(this.state.menu.filter((m) => m.active));
+  async listMenuItems(opts: { includeUnavailable?: boolean } = {}): Promise<MenuItem[]> {
+    return clone(sortMenu(this.state.menu.filter((m) => opts.includeUnavailable || m.active)));
+  }
+
+  async upsertMenuItem(input: MenuItemInput): Promise<MenuItem> {
+    const check = validateMenuItemInput(input);
+    if (!check.ok) throw new RepositoryError("invalid", check.error);
+    const v = check.value;
+    const duplicate = this.state.menu.find(
+      (m) => m.id !== v.id && m.category === v.category && m.name.toLocaleLowerCase("es") === v.name.toLocaleLowerCase("es"),
+    );
+    if (duplicate) throw new RepositoryError("conflict", `Ya hay un «${duplicate.name}» en esa categoría`);
+
+    if (v.id) {
+      const item = this.state.menu.find((m) => m.id === v.id);
+      if (!item) throw new RepositoryError("not_found", "Producto no encontrado");
+      Object.assign(item, {
+        name: v.name,
+        category: v.category,
+        priceCents: v.priceCents,
+        station: v.station,
+        active: v.active ?? item.active,
+        sortOrder: v.sortOrder ?? item.sortOrder,
+      });
+      this.emit("menu");
+      return clone(item);
+    }
+    const sameCategory = this.state.menu.filter((m) => m.category === v.category);
+    const item: MenuItem = {
+      id: this.newId("mi"),
+      name: v.name,
+      category: v.category,
+      priceCents: v.priceCents,
+      station: v.station,
+      active: v.active ?? true,
+      sortOrder: v.sortOrder ?? Math.max(-1, ...sameCategory.map((m) => m.sortOrder)) + 1,
+    };
+    this.state.menu.push(item);
+    this.emit("menu");
+    return clone(item);
+  }
+
+  async deleteMenuItem(menuItemId: Id): Promise<void> {
+    if (!this.state.menu.some((m) => m.id === menuItemId)) throw new RepositoryError("not_found", "Producto no encontrado");
+    this.state.menu = this.state.menu.filter((m) => m.id !== menuItemId);
+    // Las líneas ya pedidas conservan nombre y precio; solo pierden el vínculo con la carta.
+    this.state.tickets.forEach((t) => t.lines.forEach((l) => {
+      if (l.menuItemId === menuItemId) l.menuItemId = null;
+    }));
+    this.emit("menu");
   }
 
   async listOpenTickets(): Promise<Ticket[]> {

@@ -2,6 +2,7 @@ import type { PostgrestError, RealtimeChannel, SupabaseClient } from "@supabase/
 import { computeSettlement, linesSubtotal, summarizePayments } from "../../domain/checkout";
 import { normalizeElement } from "../../domain/floor";
 import { distributeTips } from "../../domain/tips";
+import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { workedHoursByStaff } from "../../domain/timeTracking";
 import type {
   BoundDevice,
@@ -83,6 +84,7 @@ const REALTIME_TABLES: Record<string, ChangedEntity> = {
   staff: "staff",
   time_entries: "time_entries",
   bound_devices: "devices",
+  menu_items: "menu",
 };
 
 const ERROR_CODES: Record<string, RepositoryErrorCode> = {
@@ -249,18 +251,40 @@ export class SupabaseRepository implements Repository {
 
   // ─── Carta y comandas ──────────────────────────────────────────────────────
 
-  async listMenuItems(): Promise<MenuItem[]> {
+  async listMenuItems(opts: { includeUnavailable?: boolean } = {}): Promise<MenuItem[]> {
+    let q = this.db
+      .from("menu_items")
+      .select("id, name, category, price_cents, station, active, sort_order")
+      .eq("restaurant_id", this.restaurantId);
+    if (!opts.includeUnavailable) q = q.eq("active", true);
+    const rows = await this.run(q.returns<MenuItemRow[]>());
+    return sortMenu(rows.map(toMenuItem));
+  }
+
+  async upsertMenuItem(input: MenuItemInput): Promise<MenuItem> {
+    const check = validateMenuItemInput(input);
+    if (!check.ok) throw new RepositoryError("invalid", check.error);
+    const v = check.value;
+    const values = {
+      name: v.name,
+      category: v.category,
+      price_cents: v.priceCents,
+      station: v.station,
+      ...(v.active !== undefined && { active: v.active }),
+      ...(v.sortOrder !== undefined && { sort_order: v.sortOrder }),
+    };
+    const q = v.id
+      ? this.db.from("menu_items").update(values).eq("restaurant_id", this.restaurantId).eq("id", v.id)
+      : this.db.from("menu_items").insert({ ...values, restaurant_id: this.restaurantId });
+    const row = await this.run(q.select("id, name, category, price_cents, station, active, sort_order").single<MenuItemRow>());
+    return toMenuItem(row);
+  }
+
+  async deleteMenuItem(menuItemId: Id): Promise<void> {
     const rows = await this.run(
-      this.db
-        .from("menu_items")
-        .select("id, name, category, price_cents, station, active, sort_order")
-        .eq("restaurant_id", this.restaurantId)
-        .eq("active", true)
-        .order("category")
-        .order("sort_order")
-        .returns<MenuItemRow[]>(),
+      this.db.from("menu_items").delete().eq("restaurant_id", this.restaurantId).eq("id", menuItemId).select("id"),
     );
-    return rows.map(toMenuItem);
+    if (rows.length === 0) throw new RepositoryError("forbidden", "No se pudo quitar el producto (¿permisos de gerente?)");
   }
 
   async listOpenTickets(): Promise<Ticket[]> {

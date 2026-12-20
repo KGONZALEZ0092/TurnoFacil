@@ -40,6 +40,7 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
 
 ## Estado actual del código
 - `src/App.jsx`: UI del prototipo (JS) **conectada al `Repository`** vía `src/repositories/react.tsx` (`useRepository`, `useRepoQuery`). `main.tsx` arranca con `DemoMemoryRepository`. Pendiente: pasar pantallas a componentes TS.
+- `src/features/menu/MenuEditor.tsx`: gestión de la carta (solo gerente): alta, edición de precios, agotado y baja. Las líneas de comanda copian nombre y precio, así que cambiar o quitar un producto no altera lo ya pedido.
 - `src/domain/`: tipos y lógica pura (cobro, propinas, fichajes, KDS, plano). Sin dependencias de UI ni backend. Importes en céntimos.
 - `src/repositories/Repository.ts`: interfaz común, ligada a un `restaurantId`.
   - `demo/DemoMemoryRepository.ts` + `demo/seed.ts` (Bar La Esquina).

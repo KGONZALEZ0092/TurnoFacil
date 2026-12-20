@@ -11,6 +11,7 @@ import {
   summarizePayments,
 } from "./domain";
 import { repoErrorMessage, useRepoQuery, useRepository } from "./repositories/react";
+import { MenuEditor } from "./features/menu/MenuEditor";
 import {
   LayoutGrid,
   ClipboardList,
@@ -52,6 +53,7 @@ import {
   Armchair,
   Save,
   RotateCw,
+  BookOpen,
 } from "lucide-react";
 
 const SHAPE_OPTIONS = [
@@ -263,7 +265,7 @@ export default function App() {
   const { data: zones } = useRepoQuery(["floor"], (r) => r.listZones(), []);
   const { data: repoTables } = useRepoQuery(["floor"], (r) => r.listFloorElements(), []);
   const { data: tableGroupsRaw } = useRepoQuery(["groups"], (r) => r.listTableGroups(), []);
-  const { data: menuItems } = useRepoQuery([], (r) => r.listMenuItems(), []);
+  const { data: menuItems } = useRepoQuery(["menu"], (r) => r.listMenuItems(), []);
   const { data: openTickets } = useRepoQuery(["tickets"], (r) => r.listOpenTickets(), []);
   const { data: payments } = useRepoQuery(["payments", "shift"], (r) => r.listShiftPayments(), []);
   const { data: staff } = useRepoQuery(["staff"], (r) => r.listStaff(), []);
@@ -840,6 +842,7 @@ export default function App() {
           { id: "floor", label: "Plano", icon: LayoutGrid },
           { id: "kds", label: "Comandas", icon: ClipboardList },
           { id: "cash", label: "Caja", icon: Wallet },
+          { id: "menu", label: "Carta", icon: BookOpen },
           { id: "team", label: "Equipo", icon: Users },
         ]
       : accessRole === "waiter"
@@ -856,7 +859,7 @@ export default function App() {
       <div className="min-h-screen bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
         {/* Cabecera */}
         <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 max-w-full items-center gap-2">
             <button
               type="button"
               onClick={() => setAccessRole(null)}
@@ -868,7 +871,7 @@ export default function App() {
             <span className="hidden text-sm font-extrabold sm:inline">
               {barName.trim() || "TurnoFácil"}
             </span>
-            <nav className="flex items-center gap-1">
+            <nav className="flex min-w-0 items-center gap-1 overflow-x-auto">
               {allowedTabs.map((t) => {
                 const Icon = t.icon;
                 return (
@@ -876,7 +879,7 @@ export default function App() {
                     key={t.id}
                     type="button"
                     onClick={() => setView(t.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition ${
                       view === t.id
                         ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950"
                         : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
@@ -1576,6 +1579,9 @@ export default function App() {
             </div>
           )}
 
+          {/* VISTA CARTA (solo gerente) */}
+          {view === "menu" && accessRole === "manager" && <MenuEditor onToast={showToast} />}
+
           {/* VISTA EQUIPO */}
           {view === "team" && accessRole === "manager" && (
             <div className="space-y-4">
@@ -1729,6 +1735,9 @@ export default function App() {
               </div>
 
               <div className="mt-2 grid grid-cols-2 gap-1.5">
+                {menuItems.filter((m) => m.category === category).length === 0 && (
+                  <p className="col-span-2 py-2 text-center text-xs text-slate-500">No hay productos disponibles en esta categoría.</p>
+                )}
                 {menuItems.filter((m) => m.category === category).map((item) => (
                   <button
                     key={item.id}

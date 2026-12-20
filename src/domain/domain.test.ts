@@ -124,3 +124,17 @@ describe("normalizeElement", () => {
     expect(normalizeElement(wall).seats).toBe(0);
   });
 });
+
+import { sortMenu, validateMenuItemInput } from "./menu";
+describe("carta", () => {
+  it("normaliza el nombre y rechaza datos absurdos", () => {
+    expect(validateMenuItemInput({ name: " Caña  doble ", category: "drinks", priceCents: 300, station: "bar" })).toMatchObject({ ok: true, value: { name: "Caña doble" } });
+    expect(validateMenuItemInput({ name: "x".repeat(61), category: "drinks", priceCents: 300, station: "bar" }).ok).toBe(false);
+    expect(validateMenuItemInput({ name: "Agua", category: "drinks", priceCents: -1, station: "bar" }).ok).toBe(false);
+    expect(validateMenuItemInput({ name: "Agua", category: "postres" as never, priceCents: 100, station: "bar" }).ok).toBe(false);
+  });
+  it("ordena por categoría y luego por orden", () => {
+    const m = (id: string, category: "drinks" | "tapas" | "food", sortOrder: number) => ({ id, name: id, category, sortOrder, priceCents: 1, station: "bar" as const, active: true });
+    expect(sortMenu([m("p", "food", 0), m("b2", "drinks", 1), m("t", "tapas", 0), m("b1", "drinks", 0)]).map((x) => x.id)).toEqual(["b1", "b2", "t", "p"]);
+  });
+});
