@@ -9,7 +9,13 @@ insert into auth.users (id, is_anonymous) values
   ('00000000-0000-0000-0000-00000000000b', false),
   ('00000000-0000-0000-0000-00000000000d', true),
   ('00000000-0000-0000-0000-00000000000e', true),
-  ('00000000-0000-0000-0000-00000000000f', true);
+  ('00000000-0000-0000-0000-00000000000f', true),
+  ('00000000-0000-0000-0000-00000000000c', true),
+  ('00000000-0000-0000-0000-000000000009', true),
+  ('00000000-0000-0000-0000-000000000008', true),
+  ('00000000-0000-0000-0000-000000000007', true),
+  ('00000000-0000-0000-0000-000000000006', true),
+  ('00000000-0000-0000-0000-000000000005', true);
 
 create function pg_temp.expect_error(p_sql text, p_like text) returns void language plpgsql as $$
 begin
@@ -186,6 +192,99 @@ select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-0000000
 select pg_temp.check((select count(*) = 0 from public.restaurants), 'un dispositivo revocado pierde el acceso');
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000e","is_anonymous":true}', false);
 select pg_temp.check((select count(*) = 0 from public.floor_elements), 'el otro móvil revocado tampoco ve el plano');
+
+-- ── QR de gerente con segunda barrera ───────────────────────────────────────
+-- C = portátil de oficina que escanea el QR de gerente; 9 = alguien que intenta colarse.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+insert into public.staff (restaurant_id, full_name, role) values (current_setting('tf.rid')::uuid, 'Diego', 'manager');
+select public.set_staff_pin((select id from public.staff where full_name = 'Diego'), '4567');
+select set_config('tf.mtoken', (select token from public.rotate_printed_link(current_setting('tf.rid')::uuid, 'manager', false)), false);
+select pg_temp.expect_error($$ select * from public.create_temporary_link(current_setting('tf.rid')::uuid, 'manager', 'x', 60) $$, '%QR de gerente%');
+select pg_temp.expect_error($$ select owner_email from public.restaurants $$, '%permission denied%');
+select pg_temp.expect_error($$ update public.bound_devices set role = 'manager' $$, '%permission denied%');
+
+-- Sin email del dueño no se puede usar el QR de gerente.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000c","is_anonymous":true}', false);
+select pg_temp.expect_error($$ select public.redeem_device_link(current_setting('tf.mtoken'), 'Portátil') $$, '%email del dueño%');
+reset role;
+update public.restaurants set owner_email = 'diego@barlaesquina.es' where id = current_setting('tf.rid')::uuid;
+set role authenticated;
+
+select set_config('tf.req', (select public.redeem_device_link(current_setting('tf.mtoken'), 'Portátil oficina') -> 'request' ->> 'id'), false);
+select pg_temp.check((select (public.get_manager_bind_request(current_setting('tf.req')::uuid) -> 'request' ->> 'status') = 'pending'), 'escanear el QR de gerente solo crea una solicitud pendiente');
+select pg_temp.check((select (public.get_manager_bind_request(current_setting('tf.req')::uuid) -> 'request' ->> 'sent_to') = 'd***@barlaesquina.es'), 'el dispositivo ve el email del dueño enmascarado');
+select pg_temp.check((select count(*) = 0 from public.restaurants), 'con la solicitud pendiente no ve nada del local');
+select pg_temp.expect_error($$ select * from public.email_outbox $$, '%permission denied%');
+select pg_temp.expect_error($$ select code_hash from public.manager_bind_requests $$, '%permission denied%');
+select pg_temp.check((select (public.confirm_manager_binding(current_setting('tf.req')::uuid, '000000') ->> 'attempts_left')::int = 4), 'código incorrecto: quedan 4 intentos');
+
+reset role;
+select set_config('tf.code', (select substring(body from 'dispositivo: (\d{6})') from public.email_outbox order by id desc limit 1), false);
+select pg_temp.check(current_setting('tf.code') ~ '^\d{6}$', 'el código de 6 dígitos sale en el correo al dueño');
+select pg_temp.check((select code_hash <> current_setting('tf.code') from public.manager_bind_requests where id = current_setting('tf.req')::uuid), 'el código se guarda con hash');
+set role authenticated;
+
+-- Otra sesión con el código robado no puede usar la solicitud.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000009","is_anonymous":true}', false);
+select pg_temp.expect_error($$ select public.confirm_manager_binding(current_setting('tf.req')::uuid, current_setting('tf.code')) $$, '%no encontrada%');
+select pg_temp.expect_error($$ select public.get_manager_bind_request(current_setting('tf.req')::uuid) $$, '%no encontrada%');
+
+-- El portátil confirma con el código: queda vinculado, pero bloqueado hasta el PIN de gerente.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000c","is_anonymous":true}', false);
+select pg_temp.check((select (public.confirm_manager_binding(current_setting('tf.req')::uuid, current_setting('tf.code')) ->> 'ok')::boolean), 'el código correcto vincula el dispositivo de gerente');
+select pg_temp.check((select role from public.tf_my_restaurants()) = 'manager', 'queda vinculado como gerente');
+select pg_temp.check((select count(*) = 0 from public.restaurants), 'sin PIN de gerente no ve nada');
+select pg_temp.expect_error($$ select public.close_shift(current_setting('tf.rid')::uuid, 'hours', '[]') $$, '%Solo el gerente%');
+select pg_temp.check((select count(*) = 0 from public.verify_staff_pin(current_setting('tf.rid')::uuid, '1234', true)), 'el PIN de un camarero no desbloquea el dispositivo de gerente');
+select pg_temp.check((select full_name from public.verify_staff_pin(current_setting('tf.rid')::uuid, '4567', true)) = 'Diego', 'el PIN de gerente lo desbloquea');
+select pg_temp.check((select count(*) = 1 from public.restaurants), 'desbloqueado ve su local');
+select pg_temp.check(exists (select 1 from public.get_printed_link(current_setting('tf.rid')::uuid, 'waiter')), 'desbloqueado puede gestionar los QR');
+select public.lock_device_session();
+select pg_temp.check((select count(*) = 0 from public.restaurants), '«Bloquear PIN» le quita los permisos al momento');
+
+-- Bloqueo tras 5 PIN incorrectos seguidos (ni el correcto entra durante el bloqueo).
+select count(*) from public.verify_staff_pin(current_setting('tf.rid')::uuid, '0000', true);
+select count(*) from public.verify_staff_pin(current_setting('tf.rid')::uuid, '0001', true);
+select count(*) from public.verify_staff_pin(current_setting('tf.rid')::uuid, '0002', true);
+select count(*) from public.verify_staff_pin(current_setting('tf.rid')::uuid, '0003', true);
+select count(*) from public.verify_staff_pin(current_setting('tf.rid')::uuid, '0004', true);
+select pg_temp.expect_error($$ select * from public.verify_staff_pin(current_setting('tf.rid')::uuid, '4567', true) $$, '%Demasiados PIN%');
+
+-- Aprobación desde un gerente conectado.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000008","is_anonymous":true}', false);
+select set_config('tf.req2', (select public.redeem_device_link(current_setting('tf.mtoken'), 'Móvil de Diego') -> 'request' ->> 'id'), false);
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+select pg_temp.check((select label from public.manager_bind_requests where status = 'pending') = 'Móvil de Diego', 'el gerente ve la solicitud pendiente');
+select public.decide_manager_bind_request(current_setting('tf.req2')::uuid, true);
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000008","is_anonymous":true}', false);
+select pg_temp.check((select public.get_manager_bind_request(current_setting('tf.req2')::uuid) -> 'device' ->> 'role') = 'manager', 'aprobada por un gerente, el dispositivo queda vinculado');
+
+-- Un camarero no puede aprobar solicitudes.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000007","is_anonymous":true}', false);
+select set_config('tf.req3', (select public.redeem_device_link(current_setting('tf.mtoken'), 'Desconocido') -> 'request' ->> 'id'), false);
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000008","is_anonymous":true}', false);
+select pg_temp.expect_error($$ select public.decide_manager_bind_request(current_setting('tf.req3')::uuid, true) $$, '%no encontrada%');
+-- Rechazo: ya no se puede confirmar ni con código.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+select public.decide_manager_bind_request(current_setting('tf.req3')::uuid, false);
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000007","is_anonymous":true}', false);
+select pg_temp.expect_error($$ select public.confirm_manager_binding(current_setting('tf.req3')::uuid, '123456') $$, '%ya está resuelta%');
+
+-- 5 códigos incorrectos anulan la solicitud.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000005","is_anonymous":true}', false);
+select set_config('tf.req5', (select public.redeem_device_link(current_setting('tf.mtoken'), 'Fuerza bruta') -> 'request' ->> 'id'), false);
+select public.confirm_manager_binding(current_setting('tf.req5')::uuid, '000000') from generate_series(1, 4);
+select pg_temp.check((select (public.confirm_manager_binding(current_setting('tf.req5')::uuid, '000000') ->> 'attempts_left')::int = 0), 'al 5.º código incorrecto no quedan intentos');
+select pg_temp.expect_error($$ select public.confirm_manager_binding(current_setting('tf.req5')::uuid, '000000') $$, '%ya está resuelta%');
+
+-- Renovar el QR de gerente anula las solicitudes que venían del papel viejo.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000006","is_anonymous":true}', false);
+select set_config('tf.req6', (select public.redeem_device_link(current_setting('tf.mtoken'), 'Foto del papel') -> 'request' ->> 'id'), false);
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+select public.rotate_printed_link(current_setting('tf.rid')::uuid, 'manager', false);
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-000000000006","is_anonymous":true}', false);
+select pg_temp.expect_error($$ select public.confirm_manager_binding(current_setting('tf.req6')::uuid, '000000') $$, '%ya no es válido%');
+select pg_temp.expect_error($$ select public.redeem_device_link(current_setting('tf.mtoken'), 'Otra vez') $$, '%ya no es válido%');
 
 -- ── Sin sesión (anon) ───────────────────────────────────────────────────────
 reset role;

@@ -182,8 +182,8 @@ describe("DemoMemoryRepository · QR y dispositivos", () => {
   });
 
   it("vincular con el QR impreso: el dispositivo recuerda con qué QR entró", async () => {
-    const dev = await repo.redeemDeviceLink("TF-SALA-2026", "Móvil de Lucía");
-    expect(dev).toMatchObject({ role: "waiter", linkId: "qr_sala", label: "Móvil de Lucía", revokedAt: null });
+    const res = await repo.redeemDeviceLink("TF-SALA-2026", "Móvil de Lucía");
+    expect(res).toMatchObject({ status: "bound", device: { role: "waiter", linkId: "qr_sala", label: "Móvil de Lucía", revokedAt: null } });
     expect((await repo.listDeviceLinks()).find((l) => l.id === "qr_sala")?.usedAt).toBe(new Date(NOW).toISOString());
   });
 
@@ -194,7 +194,7 @@ describe("DemoMemoryRepository · QR y dispositivos", () => {
     expect(rot.revokedDeviceIds).toEqual([]);
     expect(await active()).toEqual(before);
     await expect(repo.redeemDeviceLink("TF-SALA-2026", "x")).rejects.toMatchObject({ code: "forbidden", message: expect.stringMatching(/ya no es válido/) });
-    await expect(repo.redeemDeviceLink(rot.created.token, "Nuevo")).resolves.toMatchObject({ linkId: rot.created.link.id });
+    await expect(repo.redeemDeviceLink(rot.created.token, "Nuevo")).resolves.toMatchObject({ device: { linkId: rot.created.link.id } });
     expect((await repo.getPrintedLink("waiter"))?.token).toBe(rot.created.token);
   });
 
@@ -203,13 +203,15 @@ describe("DemoMemoryRepository · QR y dispositivos", () => {
     const rot = await repo.rotatePrintedLink("waiter", { revokeDevices: true });
     expect(rot.revokedDeviceIds.sort()).toEqual(["dev_1", "dev_3"]);
     expect(await active()).toEqual(["dev_2"]);
-    expect((await repo.listDeviceLinks()).filter((l) => l.kind === "printed").map((l) => l.role).sort()).toEqual(["kitchen", "waiter"]);
+    expect((await repo.listDeviceLinks()).filter((l) => l.kind === "printed").map((l) => l.role).sort()).toEqual(["kitchen", "manager", "waiter"]);
   });
 
   it("enlace temporal: caduca y se puede revocar junto con sus dispositivos", async () => {
     const tmp = await repo.createTemporaryLink({ role: "kitchen", label: "Tablet nueva", ttlMinutes: 30 });
     expect(tmp.link).toMatchObject({ kind: "temporary", expiresAt: new Date(NOW + 30 * 60_000).toISOString() });
-    const dev = await repo.redeemDeviceLink(tmp.token, "Tablet nueva");
+    const res0 = await repo.redeemDeviceLink(tmp.token, "Tablet nueva");
+    if (res0.status !== "bound") throw new Error("debería vincular al momento");
+    const dev = res0.device;
     clock = NOW + 31 * 60_000;
     await expect(repo.redeemDeviceLink(tmp.token, "Otra")).rejects.toMatchObject({ message: expect.stringMatching(/caducado/) });
     expect((await repo.listDeviceLinks()).some((l) => l.id === tmp.link.id)).toBe(false);
@@ -226,5 +228,102 @@ describe("DemoMemoryRepository · QR y dispositivos", () => {
   it("revocar un dispositivo concreto", async () => {
     await repo.revokeDevice("dev_3");
     expect(await active()).toEqual(["dev_1", "dev_2"]);
+  });
+});
+
+describe("DemoMemoryRepository · QR de gerente con segunda barrera", () => {
+  let repo: DemoMemoryRepository;
+  let clock: number;
+  beforeEach(() => {
+    clock = NOW;
+    repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => clock });
+  });
+  const request = async (label = "Portátil oficina") => {
+    const res = await repo.redeemDeviceLink("TF-GERENTE-2026", label);
+    if (res.status !== "pending_approval") throw new Error("el QR de gerente no debe vincular directamente");
+    return res.request;
+  };
+  const lastCode = () => repo.demoOutbox().at(-1)!.code;
+  const managerDevices = async () => (await repo.listDevices()).filter((d) => d.role === "manager" && !d.revokedAt);
+
+  it("escanear el QR de gerente solo crea una solicitud y envía un código al dueño", async () => {
+    const req = await request();
+    expect(req).toMatchObject({ status: "pending", sentTo: "d***@barlaesquina.es", deviceId: null });
+    expect(await managerDevices()).toEqual([]);
+    const mail = repo.demoOutbox().at(-1)!;
+    expect(mail.to).toBe("diego@barlaesquina.es");
+    expect(mail.code).toMatch(/^\d{6}$/);
+    expect(await repo.listManagerBindRequests()).toHaveLength(1);
+  });
+
+  it("con el código correcto queda vinculado como gerente", async () => {
+    const req = await request();
+    const dev = await repo.confirmManagerBinding(req.id, lastCode());
+    expect(dev).toMatchObject({ role: "manager", linkId: "qr_gerente", label: "Portátil oficina" });
+    expect((await repo.getManagerBindRequest(req.id)).device?.id).toBe(dev.id);
+    expect(await repo.listManagerBindRequests()).toEqual([]);
+  });
+
+  it("5 códigos incorrectos anulan la solicitud", async () => {
+    const req = await request();
+    const wrong = lastCode() === "000000" ? "111111" : "000000";
+    for (let i = 4; i >= 1; i--) {
+      await expect(repo.confirmManagerBinding(req.id, wrong)).rejects.toMatchObject({ code: "invalid", message: expect.stringContaining(`${i}`) });
+    }
+    await expect(repo.confirmManagerBinding(req.id, wrong)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(repo.confirmManagerBinding(req.id, lastCode())).rejects.toMatchObject({ code: "conflict" });
+    expect(await managerDevices()).toEqual([]);
+  });
+
+  it("la solicitud caduca a los 10 minutos", async () => {
+    const req = await request();
+    clock = NOW + 11 * 60_000;
+    await expect(repo.confirmManagerBinding(req.id, lastCode())).rejects.toMatchObject({ message: expect.stringMatching(/caducado/) });
+    expect((await repo.getManagerBindRequest(req.id)).request.status).toBe("expired");
+    expect(await repo.listManagerBindRequests()).toEqual([]);
+  });
+
+  it("un gerente conectado la aprueba o la rechaza", async () => {
+    const a = await request("Móvil de Diego");
+    const b = await request("Desconocido");
+    await repo.decideManagerBindRequest(a.id, true);
+    await repo.decideManagerBindRequest(b.id, false);
+    expect((await repo.getManagerBindRequest(a.id)).device).toMatchObject({ role: "manager", label: "Móvil de Diego" });
+    expect((await repo.getManagerBindRequest(b.id)).request.status).toBe("rejected");
+    await expect(repo.confirmManagerBinding(b.id, "123456")).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it("renovar el QR de gerente anula las solicitudes del papel viejo", async () => {
+    const req = await request();
+    await repo.rotatePrintedLink("manager", { revokeDevices: false });
+    await expect(repo.confirmManagerBinding(req.id, lastCode())).rejects.toMatchObject({ message: expect.stringMatching(/ya no es válido/) });
+    await expect(repo.redeemDeviceLink("TF-GERENTE-2026", "x")).rejects.toMatchObject({ code: "forbidden" });
+  });
+
+  it("no se pueden acumular más de 3 solicitudes pendientes", async () => {
+    await request("1");
+    await request("2");
+    await request("3");
+    await expect(request("4")).rejects.toMatchObject({ code: "conflict" });
+  });
+
+  it("no hay enlaces temporales de gerente", async () => {
+    await expect(repo.createTemporaryLink({ role: "manager" as never, label: "x", ttlMinutes: 60 })).rejects.toMatchObject({ code: "invalid" });
+  });
+
+  it("PIN: managerOnly rechaza a camareros y 5 fallos bloquean 15 minutos", async () => {
+    expect(await repo.verifyPin("1234", { managerOnly: true })).toBeNull();
+    expect((await repo.verifyPin("4567", { managerOnly: true }))?.fullName).toMatch(/Diego/);
+    for (let i = 0; i < 5; i++) expect(await repo.verifyPin("0000")).toBeNull();
+    await expect(repo.verifyPin("4567")).rejects.toMatchObject({ code: "forbidden", message: expect.stringMatching(/Demasiados/) });
+    clock = NOW + 16 * 60_000;
+    expect((await repo.verifyPin("4567"))?.fullName).toMatch(/Diego/);
+  });
+
+  it("un acierto reinicia el contador de fallos", async () => {
+    for (let i = 0; i < 4; i++) await repo.verifyPin("0000");
+    await repo.verifyPin("1234");
+    for (let i = 0; i < 4; i++) await repo.verifyPin("0000");
+    expect((await repo.verifyPin("1234"))?.fullName).toMatch(/Carlos/);
   });
 });

@@ -3,7 +3,14 @@ import { isServiceable, normalizeElement } from "../../domain/floor";
 import { distributeTips } from "../../domain/tips";
 import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { ALLOWED_CLOCK_ACTIONS, clockStateOf, workedHoursByStaff } from "../../domain/timeTracking";
-import { linkStatus } from "../../domain/types";
+import {
+  linkStatus,
+  maskEmail,
+  MANAGER_BIND_MAX_CODE_ATTEMPTS,
+  MANAGER_BIND_TTL_MINUTES,
+  PIN_LOCK_MINUTES,
+  PIN_MAX_FAILURES,
+} from "../../domain/types";
 import type {
   BoundDevice,
   CashSummary,
@@ -16,7 +23,9 @@ import type {
   IsoDateTime,
   LinkRevocation,
   LinkRotation,
+  ManagerBindRequest,
   MenuItem,
+  RedeemResult,
   Payment,
   Restaurant,
   RestaurantSettings,
@@ -25,6 +34,7 @@ import type {
   Staff,
   TableGroup,
   TableStatus,
+  TemporaryLinkRole,
   Ticket,
   TimeEntry,
   TipSplitMode,
@@ -39,7 +49,10 @@ import {
   type Repository,
   type StaffInput,
 } from "../Repository";
-import { createDemoState, type DemoState } from "./seed";
+import { createDemoState, type DemoEmail, type DemoState } from "./seed";
+
+const PRINTED_LABEL: Record<DeviceRole, string> = { waiter: "QR Sala", kitchen: "QR Cocina / Barra", manager: "QR Gerente" };
+const DEFAULT_DEVICE_LABEL: Record<DeviceRole, string> = { waiter: "Móvil sala", kitchen: "Pantalla cocina", manager: "Dispositivo gerente" };
 
 export interface DemoRepositoryOptions {
   /** Estado inicial (por defecto, "Bar La Esquina"). */
@@ -445,11 +458,32 @@ export class DemoMemoryRepository implements Repository {
     return clone(this.state.staff);
   }
 
-  async verifyPin(pin: string): Promise<Staff | null> {
-    if (!isValidPin(pin)) return null;
+  async verifyPin(pin: string, opts: { managerOnly?: boolean } = {}): Promise<Staff | null> {
+    const guard = this.state.pinGuard;
+    const now = this.now();
+    if (guard.lockedUntil !== null && guard.lockedUntil > now) {
+      const min = Math.ceil((guard.lockedUntil - now) / 60_000);
+      throw new RepositoryError("forbidden", `Demasiados PIN incorrectos. Prueba de nuevo en ${min} min.`);
+    }
+    if (!isValidPin(pin)) return null; // formato inválido: no cuenta como intento
     const staffId = Object.entries(this.state.pins).find(([, p]) => p === pin)?.[0];
     const member = this.state.staff.find((s) => s.id === staffId && s.active);
-    return member ? clone(member) : null;
+    const ok = member && (!opts.managerOnly || member.role === "manager" || member.role === "owner");
+    if (!ok) {
+      guard.failures += 1;
+      if (guard.failures >= PIN_MAX_FAILURES) {
+        guard.failures = 0;
+        guard.lockedUntil = now + PIN_LOCK_MINUTES * 60_000;
+      }
+      return null;
+    }
+    guard.failures = 0;
+    guard.lockedUntil = null;
+    return clone(member);
+  }
+
+  async lockSession(): Promise<void> {
+    // En demo no hay permisos de servidor que retirar; en Supabase se cierra el desbloqueo de gerente.
   }
 
   async upsertStaff(input: StaffInput): Promise<Staff> {
@@ -507,7 +541,7 @@ export class DemoMemoryRepository implements Repository {
     const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     const bytes = crypto.getRandomValues(new Uint8Array(8));
     const code = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
-    return `TF-${role === "kitchen" ? "C" : "S"}-${code}`;
+    return `TF-${role === "kitchen" ? "C" : role === "manager" ? "G" : "S"}-${code}`;
   }
 
   private publicLink({ token: _token, ...link }: DemoState["deviceLinks"][number]): DeviceLink {
@@ -561,7 +595,7 @@ export class DemoMemoryRepository implements Repository {
     const token = this.newToken(role);
     const link = {
       id: this.newId("qr"),
-      label: role === "kitchen" ? "QR Cocina / Barra" : "QR Sala",
+      label: PRINTED_LABEL[role],
       role,
       kind: "printed" as const,
       token,
@@ -575,7 +609,10 @@ export class DemoMemoryRepository implements Repository {
     return { created: { link: this.publicLink(link), token, url: this.linkUrl(token) }, revokedLinkIds, revokedDeviceIds };
   }
 
-  async createTemporaryLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink> {
+  async createTemporaryLink(input: { role: TemporaryLinkRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink> {
+    if ((input.role as DeviceRole) === "manager") {
+      throw new RepositoryError("invalid", "Para gerentes usa el QR de gerente: siempre pide segunda confirmación");
+    }
     const label = input.label.trim();
     if (!label) throw new RepositoryError("invalid", "Pon un nombre al enlace (p. ej. «Móvil de Lucía»)");
     if (!(input.ttlMinutes >= 1 && input.ttlMinutes <= 7 * 24 * 60)) {
@@ -607,28 +644,144 @@ export class DemoMemoryRepository implements Repository {
     return { revokedDeviceIds };
   }
 
-  async redeemDeviceLink(token: string, deviceLabel: string): Promise<BoundDevice> {
+  async redeemDeviceLink(token: string, deviceLabel: string): Promise<RedeemResult> {
     const link = this.state.deviceLinks.find((l) => l.token === token.trim());
     const status = link ? linkStatus(link, this.now()) : null;
     if (!link || status === "revoked") {
       throw new RepositoryError("forbidden", "Este QR ya no es válido. Pide al gerente el QR nuevo.");
     }
     if (status === "expired") throw new RepositoryError("forbidden", "Este enlace ha caducado. Pide al gerente uno nuevo.");
-    const label = deviceLabel.trim() || (link.role === "kitchen" ? "Pantalla cocina" : "Móvil sala");
+    const label = deviceLabel.trim() || DEFAULT_DEVICE_LABEL[link.role];
+    link.usedAt = this.nowIso();
+    if (link.role === "manager") return { status: "pending_approval", request: this.createManagerRequest(link.id, label) };
+    const device = this.bindDevice(link.id, label, link.role);
+    this.emit("devices");
+    return { status: "bound", device };
+  }
+
+  async confirmManagerBinding(requestId: Id, code: string): Promise<BoundDevice> {
+    const req = this.findManagerRequest(requestId);
+    this.assertRequestPending(req);
+    if (code.trim() !== req.code) {
+      req.attempts += 1;
+      if (req.attempts >= MANAGER_BIND_MAX_CODE_ATTEMPTS) {
+        req.status = "rejected";
+        this.emit("devices");
+        throw new RepositoryError("forbidden", "Demasiados intentos. Vuelve a escanear el QR de gerente.");
+      }
+      const left = MANAGER_BIND_MAX_CODE_ATTEMPTS - req.attempts;
+      throw new RepositoryError("invalid", `Código incorrecto. Te quedan ${left} ${left === 1 ? "intento" : "intentos"}.`);
+    }
+    const device = this.approveRequest(req);
+    this.emit("devices");
+    return device;
+  }
+
+  async getManagerBindRequest(requestId: Id): Promise<{ request: ManagerBindRequest; device: BoundDevice | null }> {
+    const req = this.findManagerRequest(requestId);
+    this.expireIfNeeded(req);
+    const device = req.deviceId ? this.state.devices.find((d) => d.id === req.deviceId) ?? null : null;
+    return { request: this.publicRequest(req), device: device ? clone(device) : null };
+  }
+
+  async listManagerBindRequests(): Promise<ManagerBindRequest[]> {
+    this.state.managerRequests.forEach((r) => this.expireIfNeeded(r));
+    return this.state.managerRequests
+      .filter((r) => r.status === "pending")
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((r) => this.publicRequest(r));
+  }
+
+  async decideManagerBindRequest(requestId: Id, approve: boolean): Promise<void> {
+    const req = this.findManagerRequest(requestId);
+    this.assertRequestPending(req);
+    if (approve) this.approveRequest(req);
+    else req.status = "rejected";
+    this.emit("devices");
+  }
+
+  /** Solo demo: correos que habría recibido el dueño (códigos de vinculación de gerente). */
+  demoOutbox(): DemoEmail[] {
+    return clone(this.state.outbox);
+  }
+
+  private bindDevice(linkId: Id, label: string, role: DeviceRole): BoundDevice {
     const device: BoundDevice = {
       id: this.newId("dev"),
       label,
-      role: link.role,
-      linkId: link.id,
+      role,
+      linkId,
       lastSeenAt: this.nowIso(),
       batteryPct: null,
       charging: null,
       revokedAt: null,
     };
     this.state.devices.push(device);
-    link.usedAt = this.nowIso();
-    this.emit("devices");
     return clone(device);
+  }
+
+  private createManagerRequest(linkId: Id, label: string): ManagerBindRequest {
+    const pendingForLink = this.state.managerRequests.filter((r) => r.linkId === linkId && (this.expireIfNeeded(r), r.status === "pending"));
+    if (pendingForLink.length >= 3) {
+      throw new RepositoryError("conflict", "Ya hay varias solicitudes de gerente pendientes. Espera unos minutos o pide que las revisen.");
+    }
+    const digits = crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000;
+    const code = digits.toString().padStart(6, "0");
+    const createdAt = this.nowIso();
+    const req = {
+      id: this.newId("mgr"),
+      label,
+      status: "pending" as const,
+      sentTo: maskEmail(this.state.ownerEmail),
+      createdAt,
+      expiresAt: new Date(this.now() + MANAGER_BIND_TTL_MINUTES * 60_000).toISOString(),
+      deviceId: null,
+      linkId,
+      code,
+      attempts: 0,
+    };
+    this.state.managerRequests.push(req);
+    this.state.outbox.push({
+      to: this.state.ownerEmail,
+      subject: `Código para dar acceso de gerente a «${label}»`,
+      body: `Alguien ha escaneado el QR de gerente de ${this.state.restaurant.name} desde «${label}». Si eres tú o lo autorizas, introduce este código en ese dispositivo. Caduca en ${MANAGER_BIND_TTL_MINUTES} minutos. Si no lo reconoces, ignóralo y renueva el QR de gerente.`,
+      code,
+      sentAt: createdAt,
+    });
+    this.emit("devices");
+    return this.publicRequest(req);
+  }
+
+  private findManagerRequest(requestId: Id) {
+    const req = this.state.managerRequests.find((r) => r.id === requestId);
+    if (!req) throw new RepositoryError("not_found", "Solicitud no encontrada. Vuelve a escanear el QR de gerente.");
+    return req;
+  }
+
+  private expireIfNeeded(req: DemoState["managerRequests"][number]): void {
+    if (req.status === "pending" && Date.parse(req.expiresAt) <= this.now()) req.status = "expired";
+  }
+
+  private assertRequestPending(req: DemoState["managerRequests"][number]): void {
+    this.expireIfNeeded(req);
+    if (req.status === "expired") throw new RepositoryError("forbidden", "La solicitud ha caducado. Vuelve a escanear el QR de gerente.");
+    if (req.status !== "pending") throw new RepositoryError("conflict", "Esta solicitud ya está resuelta.");
+    const link = this.state.deviceLinks.find((l) => l.id === req.linkId);
+    if (!link || linkStatus(link, this.now()) !== "active") {
+      req.status = "rejected";
+      throw new RepositoryError("forbidden", "Este QR ya no es válido. Pide al gerente el QR nuevo.");
+    }
+  }
+
+  private approveRequest(req: DemoState["managerRequests"][number]): BoundDevice {
+    const device = this.bindDevice(req.linkId, req.label, "manager");
+    req.status = "approved";
+    req.deviceId = device.id;
+    return device;
+  }
+
+  private publicRequest({ linkId: _l, code: _c, attempts: _a, ...req }: DemoState["managerRequests"][number]): ManagerBindRequest {
+    return clone(req);
   }
 
   subscribe(listener: ChangeListener): () => void {

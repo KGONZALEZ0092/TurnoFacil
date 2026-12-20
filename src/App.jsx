@@ -55,6 +55,7 @@ import {
   Save,
   RotateCw,
   BookOpen,
+  Mail,
 } from "lucide-react";
 
 const SHAPE_OPTIONS = [
@@ -292,6 +293,18 @@ export default function App() {
   // Dispositivo vinculado en este navegador: { deviceId, role, label }
   const [deviceSession, setDeviceSession] = useState(null);
   const [enteredViaDevice, setEnteredViaDevice] = useState(false);
+  // QR de gerente: solicitud pendiente de segunda barrera y desbloqueo con PIN de gerente
+  const [pendingManager, setPendingManager] = useState(null);
+  const [managerCode, setManagerCode] = useState("");
+  const [unlockPrompt, setUnlockPrompt] = useState(false);
+  const [unlockPin, setUnlockPin] = useState("");
+  const [unlockError, setUnlockError] = useState(null);
+  const { data: pendingStatus } = useRepoQuery(
+    ["devices"],
+    (r) => (pendingManager ? r.getManagerBindRequest(pendingManager.id) : Promise.resolve(null)),
+    null,
+    [pendingManager?.id]
+  );
   const thisDevice = deviceSession ? devices.find((d) => d.id === deviceSession.deviceId) : null;
   const thisDeviceRevoked = Boolean(thisDevice?.revokedAt);
 
@@ -303,6 +316,13 @@ export default function App() {
       showToast("Este dispositivo ha sido desconectado por el gerente. Escanea el QR nuevo.");
     }
   }, [accessRole, enteredViaDevice, thisDeviceRevoked, showToast]);
+
+  // Si otro gerente aprueba la solicitud mientras esta pantalla espera, se avanza sola.
+  const approvedDevice = pendingManager && pendingStatus?.request?.id === pendingManager.id ? pendingStatus.device : null;
+  useEffect(() => {
+    if (approvedDevice) finishManagerBinding(approvedDevice);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [approvedDevice?.id]);
 
   const clearBindUrl = useCallback(() => {
     if (window.location.pathname.startsWith("/vincular")) window.history.replaceState(null, "", "/");
@@ -412,18 +432,30 @@ export default function App() {
 
   const handlePinVerify = useCallback(
     async (pin) => {
-      const member = await runAction(() => repo.verifyPin(pin));
+      // En un dispositivo de gerente solo vale un PIN de gerente (y es lo que lo desbloquea en servidor).
+      const managerOnly = enteredViaDevice && deviceSession?.role === "manager";
+      let member;
+      try {
+        member = await repo.verifyPin(pin, { managerOnly });
+      } catch (err) {
+        setPinInput("");
+        showToast(repoErrorMessage(err));
+        return;
+      }
       if (!member) {
-        showToast("PIN no válido");
+        setPinInput("");
+        showToast(managerOnly ? "PIN de gerente no válido" : "PIN no válido");
         return;
       }
       setActiveStaff(member);
-      setAccessRole(member.role === "owner" ? "manager" : member.role);
+      // Un dispositivo vinculado no cambia de rol por el PIN (un gerente en el móvil de sala sigue en sala).
+      const staffRole = member.role === "owner" ? "manager" : member.role;
+      setAccessRole(enteredViaDevice && deviceSession ? deviceSession.role : staffRole);
       setPinLocked(false);
       setPinInput("");
       showToast(`Turno activo · ${member.fullName}`);
     },
-    [repo, runAction, showToast]
+    [repo, showToast, enteredViaDevice, deviceSession]
   );
 
   const commitBarName = useCallback(() => {
@@ -732,7 +764,14 @@ export default function App() {
 
   const confirmBinding = async () => {
     try {
-      const device = await repo.redeemDeviceLink(bindToken ?? "", bindLabel);
+      const res = await repo.redeemDeviceLink(bindToken ?? "", bindLabel);
+      if (res.status === "pending_approval") {
+        setPendingManager(res.request);
+        setManagerCode("");
+        setBindError(null);
+        return;
+      }
+      const device = res.device;
       setDeviceSession({ deviceId: device.id, role: device.role, label: device.label });
       setBindToken(null);
       setBindLabel("");
@@ -744,6 +783,201 @@ export default function App() {
       setBindError(repoErrorMessage(err));
     }
   };
+
+  const finishManagerBinding = (device) => {
+    setDeviceSession({ deviceId: device.id, role: device.role, label: device.label });
+    setPendingManager(null);
+    setManagerCode("");
+    setBindToken(null);
+    setBindLabel("");
+    setBindError(null);
+    clearBindUrl();
+    setUnlockPin("");
+    setUnlockError(null);
+    setUnlockPrompt(true);
+    showToast(`Acceso de gerente confirmado · ${device.label}`);
+  };
+
+  const confirmManagerCode = async () => {
+    try {
+      const device = await repo.confirmManagerBinding(pendingManager.id, managerCode);
+      finishManagerBinding(device);
+    } catch (err) {
+      setManagerCode("");
+      setBindError(repoErrorMessage(err));
+    }
+  };
+
+  const unlockManager = async () => {
+    try {
+      const member = await repo.verifyPin(unlockPin, { managerOnly: true });
+      setUnlockPin("");
+      if (!member) {
+        setUnlockError("PIN de gerente no válido");
+        return;
+      }
+      setUnlockPrompt(false);
+      setUnlockError(null);
+      await enterRole("manager", true);
+      setActiveStaff(member);
+    } catch (err) {
+      setUnlockPin("");
+      setUnlockError(repoErrorMessage(err));
+    }
+  };
+
+  const pendingResolved = pendingStatus?.request?.status;
+  const demoMail = repo.kind === "demo" && pendingManager && typeof repo.demoOutbox === "function" ? repo.demoOutbox().at(-1) : null;
+
+  // Pantalla: confirmar acceso de gerente (código al email del dueño o aprobación de otro gerente)
+  if (pendingManager && !accessRole) {
+    const closed = pendingResolved === "rejected" || pendingResolved === "expired";
+    return (
+      <div className={darkMode ? "dark" : ""}>
+        <div className="flex min-h-screen items-center justify-center bg-slate-100 px-4 py-8 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void confirmManagerCode();
+            }}
+            className="w-full max-w-sm space-y-4 rounded-3xl bg-white p-6 shadow-xl dark:bg-slate-900"
+            aria-label="Confirmar acceso de gerente"
+          >
+            <div className="flex flex-col items-center text-center">
+              <ShieldCheck className="h-10 w-10 text-indigo-600" />
+              <h1 className="mt-2 text-xl font-extrabold">Confirma el acceso de gerente</h1>
+              <p className="text-sm text-slate-500">
+                «{pendingManager.label}» · {restaurant?.name ?? ""}
+              </p>
+            </div>
+            {closed ? (
+              <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm font-bold text-rose-800 dark:bg-rose-950/50 dark:text-rose-200">
+                {pendingResolved === "expired"
+                  ? "La solicitud ha caducado. Vuelve a escanear el QR de gerente."
+                  : "La solicitud se ha rechazado. Habla con el dueño o vuelve a escanear el QR."}
+              </p>
+            ) : (
+              <>
+                <p className="text-sm">
+                  Hemos enviado un código de 6 dígitos a <strong>{pendingManager.sentTo}</strong>. Caduca a las{" "}
+                  {new Date(pendingManager.expiresAt).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })}.
+                </p>
+                <label className="block text-xs font-bold">
+                  Código del email
+                  <input
+                    value={managerCode}
+                    onChange={(e) => setManagerCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    placeholder="••••••"
+                    className="mt-1 w-full rounded-xl border border-slate-300 bg-white py-3 text-center text-2xl font-black tracking-[0.4em] dark:border-slate-700 dark:bg-slate-800"
+                  />
+                </label>
+                {bindError && (
+                  <p role="alert" className="rounded-xl bg-rose-50 p-3 text-xs font-bold text-rose-800 dark:bg-rose-950/50 dark:text-rose-200">
+                    {bindError}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  disabled={managerCode.length !== 6}
+                  className="min-h-[52px] w-full rounded-xl bg-emerald-600 text-sm font-extrabold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  Confirmar
+                </button>
+                <p className="rounded-xl bg-slate-50 p-3 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                  <strong>¿Sin acceso al email?</strong> Pide a un gerente que apruebe «{pendingManager.label}» en <strong>Equipo</strong>. Esta
+                  pantalla avanzará sola.
+                </p>
+                {demoMail && (
+                  <div className="rounded-xl border-2 border-dashed border-indigo-300 p-3 text-xs dark:border-indigo-800" aria-label="Buzón del dueño (demo)">
+                    <div className="mb-1 flex items-center gap-1.5 font-extrabold text-indigo-700 dark:text-indigo-300">
+                      <Mail className="h-3.5 w-3.5" /> Buzón del dueño (solo demo)
+                    </div>
+                    <div className="text-slate-500">Para: {demoMail.to}</div>
+                    <div className="font-bold">{demoMail.subject}</div>
+                    <div className="mt-1 font-mono text-lg font-black tracking-widest">{demoMail.code}</div>
+                  </div>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setPendingManager(null);
+                setManagerCode("");
+                setBindError(null);
+                setBindToken(null);
+                clearBindUrl();
+              }}
+              className="min-h-[44px] w-full rounded-xl border border-slate-300 text-xs font-bold dark:border-slate-700"
+            >
+              {closed ? "Volver" : "Cancelar"}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // Pantalla: desbloquear un dispositivo de gerente con PIN de gerente
+  if (unlockPrompt && !accessRole) {
+    return (
+      <div className={darkMode ? "dark" : ""}>
+        <div className="flex min-h-screen items-center justify-center bg-slate-100 px-4 py-8 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void unlockManager();
+            }}
+            className="w-full max-w-xs space-y-4 rounded-3xl bg-white p-6 text-center shadow-xl dark:bg-slate-900"
+            aria-label="PIN de gerente"
+          >
+            <KeyRound className="mx-auto h-8 w-8 text-emerald-600" />
+            <h1 className="text-xl font-extrabold">PIN de gerente</h1>
+            <p className="text-xs text-slate-500">
+              {deviceSession?.label ?? "Este dispositivo"} · el PIN de un camarero no sirve aquí.
+              {repo.kind === "demo" && " Demo: 4567"}
+            </p>
+            <input
+              type="password"
+              inputMode="numeric"
+              maxLength={4}
+              autoFocus
+              value={unlockPin}
+              onChange={(e) => setUnlockPin(e.target.value.replace(/\D/g, "").slice(0, 4))}
+              placeholder="••••"
+              aria-label="PIN de gerente"
+              className="w-full rounded-xl border border-slate-300 bg-slate-50 py-3 text-center text-2xl font-black tracking-[0.5em] dark:border-slate-700 dark:bg-slate-800"
+            />
+            {unlockError && (
+              <p role="alert" className="rounded-xl bg-rose-50 p-3 text-xs font-bold text-rose-800 dark:bg-rose-950/50 dark:text-rose-200">
+                {unlockError}
+              </p>
+            )}
+            <button
+              type="submit"
+              disabled={unlockPin.length !== 4}
+              className="min-h-[52px] w-full rounded-xl bg-slate-900 text-sm font-extrabold text-white disabled:opacity-50 dark:bg-emerald-500 dark:text-slate-950"
+            >
+              Desbloquear
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setUnlockPrompt(false);
+                setUnlockError(null);
+                setUnlockPin("");
+              }}
+              className="min-h-[44px] w-full rounded-xl border border-slate-300 text-xs font-bold dark:border-slate-700"
+            >
+              Cancelar
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
 
   const simulateScan = async (role) => {
     const printed = await runAction(() => repo.getPrintedLink(role));
@@ -906,7 +1140,11 @@ export default function App() {
                     <div className="text-xs">
                       {thisDeviceRevoked
                         ? "Desconectado por el gerente. Escanea el QR nuevo para volver a entrar."
-                        : deviceSession.role === "kitchen" ? "Vinculado a Cocina / Barra" : "Vinculado a Sala"}
+                        : deviceSession.role === "kitchen"
+                          ? "Vinculado a Cocina / Barra"
+                          : deviceSession.role === "manager"
+                            ? "Vinculado como Gerente · entra con PIN de gerente"
+                            : "Vinculado a Sala"}
                     </div>
                   </div>
                 </div>
@@ -915,7 +1153,11 @@ export default function App() {
                     Olvidar
                   </button>
                 ) : (
-                  <button type="button" onClick={() => enterRole(deviceSession.role, true)} className="min-h-[44px] rounded-xl bg-emerald-600 px-4 text-xs font-extrabold text-white">
+                  <button
+                    type="button"
+                    onClick={() => (deviceSession.role === "manager" ? setUnlockPrompt(true) : enterRole(deviceSession.role, true))}
+                    className="min-h-[44px] rounded-xl bg-emerald-600 px-4 text-xs font-extrabold text-white"
+                  >
                     Entrar
                   </button>
                 )}
@@ -932,7 +1174,11 @@ export default function App() {
                 Demo guiada (Bar La Esquina)
               </button>
               {repo.kind === "demo" &&
-                [["waiter", "Escanear QR Sala (demo)"], ["kitchen", "Escanear QR Cocina (demo)"]].map(([role, label]) => (
+                [
+                  ["waiter", "Escanear QR Sala (demo)"],
+                  ["kitchen", "Escanear QR Cocina (demo)"],
+                  ["manager", "Escanear QR Gerente (demo)"],
+                ].map(([role, label]) => (
                   <button
                     key={role}
                     type="button"
@@ -1030,7 +1276,10 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setPinLocked(true)}
+              onClick={() => {
+                setPinLocked(true);
+                void repo.lockSession().catch(() => {});
+              }}
               className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold dark:border-slate-700 dark:bg-slate-800"
             >
               <KeyRound className="h-3.5 w-3.5" />
@@ -2044,8 +2293,12 @@ export default function App() {
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
             <div className="w-full max-w-xs space-y-3 rounded-3xl bg-white p-5 text-center shadow-2xl dark:bg-slate-900">
               <KeyRound className="mx-auto h-6 w-6 text-emerald-600" />
-              <h3 className="text-base font-extrabold">Cambiar de camarero</h3>
-              <p className="text-xs text-slate-500">Demo: 1234 · 2345 · 3456 · 4567</p>
+              <h3 className="text-base font-extrabold">
+                {enteredViaDevice && deviceSession?.role === "manager" ? "Desbloquear gerente" : "Cambiar de camarero"}
+              </h3>
+              <p className="text-xs text-slate-500">
+                {enteredViaDevice && deviceSession?.role === "manager" ? "Solo PIN de gerente · demo: 4567" : "Demo: 1234 · 2345 · 3456 · 4567"}
+              </p>
               <input
                 type="password"
                 inputMode="numeric"

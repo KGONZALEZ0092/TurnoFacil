@@ -13,8 +13,14 @@ export type Cents = number;
 // ─── Local y roles ────────────────────────────────────────────────────────────
 
 export type StaffRole = "owner" | "manager" | "waiter" | "kitchen";
-/** Roles con los que se puede vincular un dispositivo por QR/enlace. */
-export type DeviceRole = Extract<StaffRole, "waiter" | "kitchen">;
+/**
+ * Roles con los que se puede vincular un dispositivo por QR/enlace.
+ * `manager` solo con el QR de gerente y con segunda barrera (código al email del dueño
+ * o aprobación de otro gerente); después, cada entrada exige un PIN de gerente.
+ */
+export type DeviceRole = Extract<StaffRole, "waiter" | "kitchen" | "manager">;
+/** Roles que admiten enlaces temporales (el de gerente solo existe como QR impreso). */
+export type TemporaryLinkRole = Extract<DeviceRole, "waiter" | "kitchen">;
 
 export type TipSplitMode = "hours" | "weight" | "equal";
 
@@ -220,6 +226,43 @@ export interface LinkRotation extends LinkRevocation {
   created: CreatedDeviceLink;
   /** QR impresos anteriores que dejan de funcionar. */
   revokedLinkIds: Id[];
+}
+
+/**
+ * Solicitud creada al escanear el QR de gerente. No da acceso por sí sola: se confirma
+ * con el código enviado al email del dueño o con la aprobación de un gerente conectado.
+ */
+export type ManagerBindStatus = "pending" | "approved" | "rejected" | "expired";
+
+export interface ManagerBindRequest {
+  id: Id;
+  /** Nombre que el dispositivo se ha puesto (p. ej. «Portátil oficina»). */
+  label: string;
+  status: ManagerBindStatus;
+  /** Email del dueño enmascarado (d***@gmail.com), para que el dispositivo sepa dónde mirar. */
+  sentTo: string;
+  createdAt: IsoDateTime;
+  expiresAt: IsoDateTime;
+  /** Dispositivo creado al aprobarse (solo visible para quien hizo la solicitud). */
+  deviceId: Id | null;
+}
+
+export type RedeemResult =
+  | { status: "bound"; device: BoundDevice }
+  | { status: "pending_approval"; request: ManagerBindRequest };
+
+/** Minutos que dura una solicitud de gerente y su código. */
+export const MANAGER_BIND_TTL_MINUTES = 10;
+/** Intentos de código permitidos antes de anular la solicitud. */
+export const MANAGER_BIND_MAX_CODE_ATTEMPTS = 5;
+/** PIN: fallos seguidos permitidos y minutos de bloqueo al superarlos. */
+export const PIN_MAX_FAILURES = 5;
+export const PIN_LOCK_MINUTES = 15;
+
+export function maskEmail(email: string): string {
+  const [user = "", domain = ""] = email.split("@");
+  if (!domain) return "***";
+  return `${user.slice(0, 1)}***@${domain}`;
 }
 
 export type LinkStatus = "active" | "expired" | "revoked";

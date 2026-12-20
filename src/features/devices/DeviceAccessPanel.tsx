@@ -8,6 +8,7 @@ import {
   Copy,
   Link2,
   RefreshCw,
+  ShieldCheck,
   Smartphone,
   UtensilsCrossed,
   Wifi,
@@ -15,13 +16,21 @@ import {
   X,
 } from "lucide-react";
 import { QrCode } from "../../components/QrCode";
-import type { BoundDevice, CreatedDeviceLink, DeviceLink, DeviceRole } from "../../domain";
+import type { BoundDevice, CreatedDeviceLink, DeviceLink, DeviceRole, ManagerBindRequest, TemporaryLinkRole } from "../../domain";
 import { repoErrorMessage, useRepoQuery, useRepository } from "../../repositories/react";
 
 const ROLE_INFO: Record<DeviceRole, { title: string; short: string; hint: string; Icon: typeof ChefHat }> = {
   waiter: { title: "QR Sala", short: "Sala", hint: "Para los móviles de camareros: plano, comandas, cobro y fichaje.", Icon: UtensilsCrossed },
   kitchen: { title: "QR Cocina / Barra", short: "Cocina / Barra", hint: "Para la tablet o móvil de cocina y barra: pantalla de comandas (KDS).", Icon: ChefHat },
+  manager: {
+    title: "QR Gerente",
+    short: "Gerente",
+    hint: "Para la oficina. No da acceso por sí solo: pide un código enviado a tu email o tu aprobación aquí, y después el PIN de gerente.",
+    Icon: ShieldCheck,
+  },
 };
+
+const PRINTED_ROLES = ["waiter", "kitchen", "manager"] as const;
 
 const TTL_OPTIONS = [
   { minutes: 60, label: "1 hora" },
@@ -51,9 +60,14 @@ export function DeviceAccessPanel({ onToast }: { onToast: (msg: string) => void 
   const { data: allLinks } = useRepoQuery(["devices"], (r) => r.listDeviceLinks({ includeInactive: true }), [] as DeviceLink[]);
   const { data: printed } = useRepoQuery(
     ["devices"],
-    async (r) => ({ waiter: await r.getPrintedLink("waiter"), kitchen: await r.getPrintedLink("kitchen") }),
-    { waiter: null, kitchen: null } as Record<DeviceRole, CreatedDeviceLink | null>,
+    async (r) => ({
+      waiter: await r.getPrintedLink("waiter"),
+      kitchen: await r.getPrintedLink("kitchen"),
+      manager: await r.getPrintedLink("manager"),
+    }),
+    { waiter: null, kitchen: null, manager: null } as Record<DeviceRole, CreatedDeviceLink | null>,
   );
+  const { data: requests } = useRepoQuery(["devices"], (r) => r.listManagerBindRequests(), [] as ManagerBindRequest[]);
 
   const linkById = useMemo(() => new Map(allLinks.map((l) => [l.id, l])), [allLinks]);
   const activeDevices = devices.filter((d) => !d.revokedAt);
@@ -66,8 +80,10 @@ export function DeviceAccessPanel({ onToast }: { onToast: (msg: string) => void 
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        {(["waiter", "kitchen"] as const).map((role) => (
+      {requests.length > 0 && <ManagerRequests requests={requests} onToast={onToast} />}
+
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        {PRINTED_ROLES.map((role) => (
           <PrintedQrCard
             key={role}
             role={role}
@@ -271,7 +287,7 @@ function TemporaryLinks({
   onToast: (msg: string) => void;
 }) {
   const repo = useRepository();
-  const [role, setRole] = useState<DeviceRole>("waiter");
+  const [role, setRole] = useState<TemporaryLinkRole>("waiter");
   const [label, setLabel] = useState("");
   const [ttl, setTtl] = useState(24 * 60);
   const [created, setCreated] = useState<CreatedDeviceLink | null>(null);
@@ -327,7 +343,7 @@ function TemporaryLinks({
           Rol
           <select
             value={role}
-            onChange={(e) => setRole(e.target.value as DeviceRole)}
+            onChange={(e) => setRole(e.target.value as TemporaryLinkRole)}
             className="mt-1 block min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-800"
           >
             <option value="waiter">Sala</option>
@@ -476,5 +492,65 @@ function DeviceRow({ device: d, link, onToast }: { device: BoundDevice; link?: D
         </div>
       )}
     </li>
+  );
+}
+
+/** Solicitudes del QR de gerente: un gerente conectado decide si ese dispositivo entra. */
+function ManagerRequests({ requests, onToast }: { requests: ManagerBindRequest[]; onToast: (msg: string) => void }) {
+  const repo = useRepository();
+  const decide = async (req: ManagerBindRequest, approve: boolean) => {
+    try {
+      await repo.decideManagerBindRequest(req.id, approve);
+      onToast(approve ? `Acceso de gerente aprobado · ${req.label}` : `Solicitud rechazada · ${req.label}`);
+    } catch (err) {
+      onToast(repoErrorMessage(err));
+    }
+  };
+  return (
+    <section
+      aria-label="Solicitudes de acceso de gerente"
+      className="rounded-2xl border-2 border-amber-400 bg-amber-50 p-4 dark:border-amber-700 dark:bg-amber-950/40"
+    >
+      <div className="flex items-start gap-2">
+        <ShieldCheck className="mt-0.5 h-5 w-5 text-amber-700 dark:text-amber-300" />
+        <div>
+          <h3 className="text-sm font-extrabold text-amber-950 dark:text-amber-100">Piden acceso de gerente ({requests.length})</h3>
+          <p className="text-xs text-amber-900/80 dark:text-amber-200/80">
+            Alguien ha escaneado el QR de gerente. Aprueba solo si sabes quién es; si no, recházalo y renueva el QR de gerente.
+          </p>
+        </div>
+      </div>
+      <ul className="mt-3 space-y-2">
+        {requests.map((req) => (
+          <li key={req.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white p-3 text-xs dark:bg-slate-900">
+            <div>
+              <div className="font-extrabold">{req.label}</div>
+              <div className="text-slate-500">
+                Pedido a las {fmtDate(req.createdAt).split(", ")[1] ?? fmtDate(req.createdAt)} · caduca a las{" "}
+                {fmtDate(req.expiresAt).split(", ")[1] ?? fmtDate(req.expiresAt)}
+              </div>
+            </div>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => void decide(req, true)}
+                aria-label={`Aprobar ${req.label}`}
+                className={`${btn} bg-emerald-600 text-white hover:bg-emerald-700`}
+              >
+                Aprobar
+              </button>
+              <button
+                type="button"
+                onClick={() => void decide(req, false)}
+                aria-label={`Rechazar ${req.label}`}
+                className={`${btn} border border-rose-200 text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300`}
+              >
+                Rechazar
+              </button>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

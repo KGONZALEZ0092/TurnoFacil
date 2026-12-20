@@ -8,6 +8,9 @@ import type {
   LinkRotation,
   DeviceLink,
   DeviceRole,
+  ManagerBindRequest,
+  RedeemResult,
+  TemporaryLinkRole,
   FloorElement,
   Id,
   IsoDateTime,
@@ -91,8 +94,14 @@ export interface Repository {
 
   // Equipo y fichajes
   listStaff(): Promise<Staff[]>;
-  /** Comprueba un PIN. En producción se valida en servidor contra un hash; nunca se descarga el PIN. */
-  verifyPin(pin: string): Promise<Staff | null>;
+  /**
+   * Comprueba un PIN. En producción se valida en servidor contra un hash; nunca se descarga el PIN.
+   * Con `managerOnly`, solo vale el PIN de un gerente/dueño (y desbloquea un dispositivo de gerente).
+   * Tras `PIN_MAX_FAILURES` fallos seguidos se bloquea `PIN_LOCK_MINUTES` y lanza `forbidden`.
+   */
+  verifyPin(pin: string, opts?: { managerOnly?: boolean }): Promise<Staff | null>;
+  /** «Bloquear PIN»: un dispositivo de gerente pierde los permisos hasta el siguiente PIN de gerente. */
+  lockSession(): Promise<void>;
   upsertStaff(input: StaffInput): Promise<Staff>;
   setStaffPin(staffId: Id, pin: string): Promise<void>;
   clock(staffId: Id, action: ClockAction): Promise<TimeEntry>;
@@ -111,10 +120,21 @@ export interface Repository {
    */
   rotatePrintedLink(role: DeviceRole, opts: { revokeDevices: boolean }): Promise<LinkRotation>;
   /** Enlace temporal (para enviar por mensaje). El token solo se puede ver ahora. */
-  createTemporaryLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink>;
+  createTemporaryLink(input: { role: TemporaryLinkRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink>;
   revokeDeviceLink(linkId: Id, opts?: { revokeDevices?: boolean }): Promise<LinkRevocation>;
-  /** El dispositivo escanea un QR/enlace y queda vinculado al local con el rol del enlace. */
-  redeemDeviceLink(token: string, deviceLabel: string): Promise<BoundDevice>;
+  /**
+   * El dispositivo escanea un QR/enlace. Sala y cocina quedan vinculados al momento;
+   * el QR de gerente solo crea una solicitud pendiente de segunda barrera.
+   */
+  redeemDeviceLink(token: string, deviceLabel: string): Promise<RedeemResult>;
+  /** Desde el dispositivo que pidió acceso: confirma con el código enviado al email del dueño. */
+  confirmManagerBinding(requestId: Id, code: string): Promise<BoundDevice>;
+  /** Desde el dispositivo que pidió acceso: estado de su solicitud (y el dispositivo si ya se aprobó). */
+  getManagerBindRequest(requestId: Id): Promise<{ request: ManagerBindRequest; device: BoundDevice | null }>;
+  /** Solicitudes de gerente pendientes (solo gerente). */
+  listManagerBindRequests(): Promise<ManagerBindRequest[]>;
+  /** Un gerente conectado aprueba o rechaza una solicitud. */
+  decideManagerBindRequest(requestId: Id, approve: boolean): Promise<void>;
 
   /** Notifica cambios (Realtime en Supabase, eventos locales en demo). Devuelve la función para darse de baja. */
   subscribe(listener: ChangeListener): () => void;

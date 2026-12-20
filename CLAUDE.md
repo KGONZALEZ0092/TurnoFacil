@@ -46,7 +46,11 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
   - **Enlaces temporales** (1 h–7 días) que se muestran una sola vez; anularlos desconecta sus dispositivos.
   - `bound_devices.linkId` guarda con qué QR entró cada dispositivo. Desconectar uno suelto también es posible.
   - `App.jsx`: pantalla `/vincular?token=…`, el acceso recuerda el dispositivo y lo expulsa si el gerente lo desconecta.
-  - Pendiente: QR de gerente con segundo factor (email o aprobación desde otro gerente), alta con código de activación y hoja imprimible de QRs.
+  - **QR Gerente** (solo impreso, sin enlaces temporales): escanearlo crea una *solicitud* (`manager_bind_requests`) que no da acceso. Se confirma con un código de 6 dígitos enviado al email del dueño (5 intentos, 10 min, ligado a la sesión que lo pidió) o con la aprobación de un gerente en Equipo. Renovar el QR anula las solicitudes pendientes.
+  - Un dispositivo de gerente entra siempre con **PIN de gerente** (`verifyPin(pin, { managerOnly: true })`). En Supabase solo tiene permisos mientras está desbloqueado (`manager_unlocked_until`, 12 h); «Bloquear PIN» llama a `lockSession()`.
+  - PIN: 5 fallos seguidos bloquean 15 min (`PIN_MAX_FAILURES`, `PIN_LOCK_MINUTES`). Un dispositivo vinculado no cambia de rol por el PIN.
+  - En demo el email del dueño se muestra en un «Buzón del dueño» (`DemoMemoryRepository.demoOutbox()`). En producción los correos se encolan en `email_outbox`: **falta la Edge Function que los envíe**.
+  - Pendiente: alta con código de activación y hoja imprimible de QRs; «Soy Gerente» sin dispositivo debe pasar a login con email en producción.
 - `src/domain/`: tipos y lógica pura (cobro, propinas, fichajes, KDS, plano). Sin dependencias de UI ni backend. Importes en céntimos.
 - `src/repositories/Repository.ts`: interfaz común, ligada a un `restaurantId`.
   - `demo/DemoMemoryRepository.ts` + `demo/seed.ts` (Bar La Esquina).

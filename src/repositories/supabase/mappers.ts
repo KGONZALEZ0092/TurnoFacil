@@ -7,6 +7,7 @@ import type {
   BoundDevice,
   DeviceLink,
   FloorElement,
+  ManagerBindRequest,
   MenuItem,
   Payment,
   Restaurant,
@@ -263,6 +264,27 @@ export interface DeviceLinkRow {
 }
 export const DEVICE_LINK_COLUMNS = "id, label, role, kind, expires_at, revoked_at, used_at, created_at";
 export const BOUND_DEVICE_COLUMNS = "id, device_link_id, label, role, last_seen_at, battery_pct, charging, revoked_at";
+/** Solicitud de gerente tal como la devuelven las RPC (`tf_manager_request_json`) o la tabla. */
+export interface ManagerBindRequestRow {
+  id: string;
+  label: string;
+  status: ManagerBindRequest["status"];
+  sent_to: string;
+  created_at: string;
+  expires_at: string;
+  bound_device_id?: string | null;
+}
+export const MANAGER_REQUEST_COLUMNS = "id, label, status, sent_to, created_at, expires_at";
+export const toManagerBindRequest = (r: ManagerBindRequestRow): ManagerBindRequest => ({
+  id: r.id,
+  label: r.label,
+  status: r.status === "pending" && Date.parse(r.expires_at) <= Date.now() ? "expired" : r.status,
+  sentTo: r.sent_to,
+  createdAt: r.created_at,
+  expiresAt: r.expires_at,
+  deviceId: r.bound_device_id ?? null,
+});
+
 export const toDeviceLink = (r: DeviceLinkRow): DeviceLink => ({
   id: r.id,
   label: r.label,

@@ -18,7 +18,9 @@ import type {
   IsoDateTime,
   LinkRevocation,
   LinkRotation,
+  ManagerBindRequest,
   MenuItem,
+  RedeemResult,
   Payment,
   Restaurant,
   RestaurantSettings,
@@ -27,6 +29,7 @@ import type {
   Staff,
   TableGroup,
   TableStatus,
+  TemporaryLinkRole,
   Ticket,
   TimeEntry,
   TipSplitMode,
@@ -48,6 +51,9 @@ import {
   STAFF_COLUMNS,
   fromFloorElementLayout,
   toBoundDevice,
+  toManagerBindRequest,
+  MANAGER_REQUEST_COLUMNS,
+  type ManagerBindRequestRow,
   toDeviceLink,
   toFloorElement,
   toMenuItem,
@@ -89,8 +95,11 @@ const REALTIME_TABLES: Record<string, ChangedEntity> = {
   staff: "staff",
   time_entries: "time_entries",
   bound_devices: "devices",
+  manager_bind_requests: "devices",
   menu_items: "menu",
 };
+
+const PRINTED_LABEL: Record<DeviceRole, string> = { waiter: "QR Sala", kitchen: "QR Cocina / Barra", manager: "QR Gerente" };
 
 const ERROR_CODES: Record<string, RepositoryErrorCode> = {
   "42501": "forbidden", // RLS / permisos / raise ... errcode 42501
@@ -526,10 +535,16 @@ export class SupabaseRepository implements Repository {
     return rows.map(toStaff);
   }
 
-  async verifyPin(pin: string): Promise<Staff | null> {
+  async verifyPin(pin: string, opts: { managerOnly?: boolean } = {}): Promise<Staff | null> {
     if (!isValidPin(pin)) return null;
-    const rows = (await this.run(this.db.rpc("verify_staff_pin", { p_restaurant_id: this.restaurantId, p_pin: pin }))) as StaffRow[] | null;
+    const rows = (await this.run(
+      this.db.rpc("verify_staff_pin", { p_restaurant_id: this.restaurantId, p_pin: pin, p_manager_only: opts.managerOnly ?? false }),
+    )) as StaffRow[] | null;
     return rows?.[0] ? toStaff(rows[0]) : null;
+  }
+
+  async lockSession(): Promise<void> {
+    await this.run(this.db.rpc("lock_device_session"));
   }
 
   async upsertStaff(input: StaffInput): Promise<Staff> {
@@ -626,7 +641,7 @@ export class SupabaseRepository implements Repository {
         .rpc("rotate_printed_link", { p_restaurant_id: this.restaurantId, p_role: role, p_revoke_devices: opts.revokeDevices })
         .single<{ id: string; token: string; created_at: string; revoked_link_ids: string[]; revoked_device_ids: string[] }>(),
     );
-    const label = role === "kitchen" ? "QR Cocina / Barra" : "QR Sala";
+    const label = PRINTED_LABEL[role];
     return {
       created: {
         link: { id: r.id, label, role, kind: "printed", expiresAt: null, revokedAt: null, usedAt: null, createdAt: r.created_at },
@@ -638,7 +653,7 @@ export class SupabaseRepository implements Repository {
     };
   }
 
-  async createTemporaryLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink> {
+  async createTemporaryLink(input: { role: TemporaryLinkRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink> {
     const label = input.label.trim();
     if (!label) throw new RepositoryError("invalid", "Pon un nombre al enlace (p. ej. «Móvil de Lucía»)");
     const created = await this.run(
@@ -674,13 +689,48 @@ export class SupabaseRepository implements Repository {
     return { revokedDeviceIds: ids ?? [] };
   }
 
-  async redeemDeviceLink(token: string, deviceLabel: string): Promise<BoundDevice> {
-    const device = await bindDeviceWithToken(this.db, token, deviceLabel);
-    if (device.restaurantId !== this.restaurantId) {
+  async redeemDeviceLink(token: string, deviceLabel: string): Promise<RedeemResult> {
+    const { restaurantId, ...result } = await bindDeviceWithToken(this.db, token, deviceLabel);
+    if (restaurantId !== null && restaurantId !== this.restaurantId) {
       throw new RepositoryError("conflict", "Este QR es de otro local");
     }
-    const { restaurantId: _restaurantId, ...rest } = device;
-    return rest;
+    return result;
+  }
+
+  async confirmManagerBinding(requestId: Id, code: string): Promise<BoundDevice> {
+    const res = (await this.run(
+      this.db.rpc("confirm_manager_binding", { p_request_id: requestId, p_code: code.trim() }),
+    )) as { ok: true; device: BoundDeviceRow } | { ok: false; attempts_left: number };
+    if (res.ok) return toBoundDevice(res.device);
+    if (res.attempts_left <= 0) throw new RepositoryError("forbidden", "Demasiados intentos. Vuelve a escanear el QR de gerente.");
+    const left = res.attempts_left;
+    throw new RepositoryError("invalid", `Código incorrecto. Te quedan ${left} ${left === 1 ? "intento" : "intentos"}.`);
+  }
+
+  async getManagerBindRequest(requestId: Id): Promise<{ request: ManagerBindRequest; device: BoundDevice | null }> {
+    const res = (await this.run(this.db.rpc("get_manager_bind_request", { p_request_id: requestId }))) as {
+      request: ManagerBindRequestRow;
+      device: BoundDeviceRow | null;
+    };
+    return { request: toManagerBindRequest(res.request), device: res.device ? toBoundDevice(res.device) : null };
+  }
+
+  async listManagerBindRequests(): Promise<ManagerBindRequest[]> {
+    const rows = await this.run(
+      this.db
+        .from("manager_bind_requests")
+        .select(MANAGER_REQUEST_COLUMNS)
+        .eq("restaurant_id", this.restaurantId)
+        .eq("status", "pending")
+        .gt("expires_at", new Date().toISOString())
+        .order("created_at", { ascending: false })
+        .returns<ManagerBindRequestRow[]>(),
+    );
+    return rows.map(toManagerBindRequest);
+  }
+
+  async decideManagerBindRequest(requestId: Id, approve: boolean): Promise<void> {
+    await this.run(this.db.rpc("decide_manager_bind_request", { p_request_id: requestId, p_approve: approve }));
   }
 
   // ─── Realtime ──────────────────────────────────────────────────────────────

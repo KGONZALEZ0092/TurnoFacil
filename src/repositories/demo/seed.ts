@@ -1,5 +1,7 @@
 import type {
   BoundDevice,
+  Id,
+  ManagerBindRequest,
   DeviceLink,
   FloorElement,
   MenuItem,
@@ -30,6 +32,22 @@ export interface DemoState {
   timeEntries: TimeEntry[];
   devices: BoundDevice[];
   deviceLinks: (DeviceLink & { token: string })[];
+  /** Email del dueño: recibe los códigos para vincular dispositivos de gerente. */
+  ownerEmail: string;
+  /** Solicitudes del QR de gerente. Solo en demo el código va en claro (en producción, hash). */
+  managerRequests: (ManagerBindRequest & { linkId: Id; code: string; attempts: number })[];
+  /** Solo en demo: correos «enviados» al dueño, para enseñar el flujo sin email real. */
+  outbox: DemoEmail[];
+  /** Fallos de PIN seguidos y bloqueo temporal. */
+  pinGuard: { failures: number; lockedUntil: number | null };
+}
+
+export interface DemoEmail {
+  to: string;
+  subject: string;
+  body: string;
+  code: string;
+  sentAt: string;
 }
 
 export const DEMO_RESTAURANT_ID = "demo-bar-la-esquina";
@@ -137,6 +155,11 @@ export function createDemoState(now: number = Date.now()): DemoState {
     deviceLinks: [
       { id: "qr_sala", label: "QR Sala", role: "waiter", kind: "printed", token: "TF-SALA-2026", expiresAt: null, revokedAt: null, usedAt: minutesAgo(3 * 24 * 60, now), createdAt: minutesAgo(30 * 24 * 60, now) },
       { id: "qr_cocina", label: "QR Cocina / Barra", role: "kitchen", kind: "printed", token: "TF-COCINA-2026", expiresAt: null, revokedAt: null, usedAt: minutesAgo(30 * 24 * 60, now), createdAt: minutesAgo(30 * 24 * 60, now) },
+      { id: "qr_gerente", label: "QR Gerente", role: "manager", kind: "printed", token: "TF-GERENTE-2026", expiresAt: null, revokedAt: null, usedAt: null, createdAt: minutesAgo(30 * 24 * 60, now) },
     ],
+    ownerEmail: "diego@barlaesquina.es",
+    managerRequests: [],
+    outbox: [],
+    pinGuard: { failures: 0, lockedUntil: null },
   };
 }

@@ -20,6 +20,8 @@ create table public.restaurants (
   alert_minutes integer not null default 12 check (alert_minutes between 1 and 240),
   has_kitchen_display boolean not null default true,
   tip_split_mode text not null default 'hours' check (tip_split_mode in ('hours', 'weight', 'equal')),
+  -- Recibe los códigos para vincular dispositivos de gerente. No se concede SELECT (ver permisos).
+  owner_email text check (owner_email is null or owner_email ~ '^[^@\s]+@[^@\s]+\.[^@\s]+$'),
   created_at timestamptz not null default now()
 );
 
@@ -40,7 +42,7 @@ create table public.device_links (
   id uuid primary key default gen_random_uuid(),
   restaurant_id uuid not null references public.restaurants (id) on delete cascade,
   label text not null check (length(btrim(label)) > 0),
-  role text not null check (role in ('waiter', 'kitchen')),
+  role text not null check (role in ('waiter', 'kitchen', 'manager')),
   kind text not null default 'temporary' check (kind in ('printed', 'temporary')),
   token_hash text not null unique,
   -- Solo en QR impresos, para reimprimir. Nunca se concede SELECT sobre esta columna.
@@ -51,7 +53,9 @@ create table public.device_links (
   created_by uuid references auth.users (id) on delete set null,
   created_at timestamptz not null default now(),
   check ((kind = 'printed') = (expires_at is null)),
-  check ((kind = 'printed') = (printed_token is not null))
+  check ((kind = 'printed') = (printed_token is not null)),
+  -- El acceso de gerente solo existe como QR impreso con segunda barrera.
+  check (role <> 'manager' or kind = 'printed')
 );
 create index device_links_restaurant_idx on public.device_links (restaurant_id);
 create unique index device_links_one_printed_per_role
@@ -63,7 +67,10 @@ create table public.bound_devices (
   auth_user_id uuid not null unique references auth.users (id) on delete cascade,
   device_link_id uuid references public.device_links (id) on delete set null,
   label text not null check (length(btrim(label)) > 0),
-  role text not null check (role in ('waiter', 'kitchen')),
+  role text not null check (role in ('waiter', 'kitchen', 'manager')),
+  -- Dispositivo de gerente: solo tiene permisos de gerente mientras está desbloqueado con un
+  -- PIN de gerente (verify_staff_pin). «Bloquear PIN» (lock_device_session) lo vuelve a cerrar.
+  manager_unlocked_until timestamptz,
   created_at timestamptz not null default now(),
   last_seen_at timestamptz,
   battery_pct smallint check (battery_pct between 0 and 100),
@@ -71,6 +78,49 @@ create table public.bound_devices (
   revoked_at timestamptz
 );
 create index bound_devices_restaurant_idx on public.bound_devices (restaurant_id);
+
+-- Solicitudes creadas al escanear el QR de gerente. No dan acceso por sí solas: se confirman
+-- con el código enviado al email del dueño (confirm_manager_binding) o con la aprobación de un
+-- gerente conectado (decide_manager_bind_request).
+create table public.manager_bind_requests (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  device_link_id uuid not null references public.device_links (id) on delete cascade,
+  -- Sesión anónima del dispositivo que pide acceso: solo ella puede confirmar con el código.
+  auth_user_id uuid not null references auth.users (id) on delete cascade,
+  label text not null check (length(btrim(label)) > 0),
+  code_hash text not null,
+  attempts smallint not null default 0,
+  status text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
+  sent_to text not null,
+  bound_device_id uuid references public.bound_devices (id) on delete set null,
+  decided_by uuid references auth.users (id) on delete set null,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null
+);
+create index manager_bind_requests_pending_idx on public.manager_bind_requests (restaurant_id) where status = 'pending';
+
+-- Intentos de PIN por sesión (bloqueo tras fallos seguidos). Sin acceso desde clientes.
+create table public.pin_attempts (
+  id bigint generated always as identity primary key,
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  auth_user_id uuid not null,
+  success boolean not null,
+  at timestamptz not null default now()
+);
+create index pin_attempts_user_at_idx on public.pin_attempts (auth_user_id, at desc);
+
+-- Correos pendientes de enviar (códigos de vinculación de gerente). Los envía una Edge Function
+-- con la service_role; ningún cliente puede leerlos.
+create table public.email_outbox (
+  id bigint generated always as identity primary key,
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  to_email text not null,
+  subject text not null,
+  body text not null,
+  created_at timestamptz not null default now(),
+  sent_at timestamptz
+);
 
 
 create table public.zones (
@@ -246,8 +296,10 @@ as $$
   select coalesce(
     (select m.role from public.memberships m
       where m.restaurant_id = p_restaurant_id and m.user_id = auth.uid()),
+    -- Un dispositivo de gerente sin desbloquear con PIN no tiene ningún permiso.
     (select d.role from public.bound_devices d
-      where d.restaurant_id = p_restaurant_id and d.auth_user_id = auth.uid() and d.revoked_at is null)
+      where d.restaurant_id = p_restaurant_id and d.auth_user_id = auth.uid() and d.revoked_at is null
+        and (d.role <> 'manager' or d.manager_unlocked_until > now()))
   );
 $$;
 
@@ -384,6 +436,9 @@ alter table public.shifts enable row level security;
 alter table public.payments enable row level security;
 alter table public.tip_allocations enable row level security;
 alter table public.time_entries enable row level security;
+alter table public.manager_bind_requests enable row level security;
+alter table public.pin_attempts enable row level security;
+alter table public.email_outbox enable row level security;
 
 -- restaurants
 create policy restaurants_select on public.restaurants for select to authenticated
@@ -400,6 +455,8 @@ create policy bound_devices_select on public.bound_devices for select to authent
   using (public.tf_is_manager(restaurant_id) or auth_user_id = auth.uid());
 create policy bound_devices_update on public.bound_devices for update to authenticated
   using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
+create policy manager_bind_requests_select on public.manager_bind_requests for select to authenticated
+  using (public.tf_is_manager(restaurant_id));
 create policy device_links_select on public.device_links for select to authenticated
   using (public.tf_is_manager(restaurant_id));
 create policy device_links_update on public.device_links for update to authenticated
@@ -447,6 +504,14 @@ create policy time_entries_select on public.time_entries for select to authentic
 
 -- Permisos de tabla: nada para anon; staff sin la columna pin_hash.
 revoke all on all tables in schema public from anon;
+revoke all on public.pin_attempts, public.email_outbox from authenticated;
+revoke select, insert, update, delete on public.manager_bind_requests from authenticated;
+grant select (id, restaurant_id, label, status, sent_to, created_at, expires_at) on public.manager_bind_requests to authenticated;
+revoke select on public.restaurants from authenticated;
+-- El gerente solo puede desconectar o renombrar dispositivos (no cambiarles el rol ni desbloquearlos).
+revoke update on public.bound_devices from authenticated;
+grant update (label, revoked_at) on public.bound_devices to authenticated;
+grant select (id, name, alert_minutes, has_kitchen_display, tip_split_mode, created_at) on public.restaurants to authenticated;
 revoke select, insert, update on public.staff from authenticated;
 grant select (id, restaurant_id, full_name, role, weight, active, created_at) on public.staff to authenticated;
 grant insert (restaurant_id, full_name, role, weight, active) on public.staff to authenticated;
@@ -471,7 +536,8 @@ begin
   if auth.uid() is null or coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false) then
     raise exception 'Necesitas una cuenta de gerente para crear un local' using errcode = '42501';
   end if;
-  insert into public.restaurants (name) values (p_name) returning id into v_id;
+  -- El email de la cuenta del dueño recibe los códigos del QR de gerente.
+  insert into public.restaurants (name, owner_email) values (p_name, auth.jwt() ->> 'email') returning id into v_id;
   insert into public.memberships (restaurant_id, user_id, role) values (v_id, auth.uid(), 'owner');
   insert into public.zones (restaurant_id, name, sort_order) values (v_id, 'Salón Interior', 0);
   insert into public.shifts (restaurant_id) values (v_id);
@@ -480,29 +546,68 @@ end;
 $$;
 
 -- Identificación por PIN: compara contra el hash en servidor y devuelve el empleado.
-create function public.verify_staff_pin(p_restaurant_id uuid, p_pin text)
+-- Comprueba un PIN con bloqueo tras 5 fallos seguidos en 15 minutos (por sesión).
+-- Con p_manager_only, solo vale el PIN de un gerente/dueño. Si la sesión es un dispositivo de
+-- gerente y el PIN es de gerente, lo desbloquea durante 12 horas (o hasta «Bloquear PIN»).
+-- No usa raise en los fallos para que el intento quede registrado.
+create function public.verify_staff_pin(p_restaurant_id uuid, p_pin text, p_manager_only boolean default false)
 returns table (id uuid, full_name text, role text, weight numeric, active boolean)
 language plpgsql
-stable
 security definer
 set search_path = ''
 as $$
+declare
+  v_device public.bound_devices;
+  v_last_ok timestamptz;
+  v_failures integer;
+  v_staff public.staff;
 begin
-  if not public.tf_is_member(p_restaurant_id) then
+  select * into v_device from public.bound_devices d
+   where d.restaurant_id = p_restaurant_id and d.auth_user_id = auth.uid() and d.revoked_at is null;
+  if not public.tf_is_member(p_restaurant_id) and v_device.id is null then
     raise exception 'Sin acceso a este local' using errcode = '42501';
   end if;
-  if p_pin !~ '^\d{4}$' then
-    return;
+
+  select max(a.at) into v_last_ok from public.pin_attempts a
+   where a.auth_user_id = auth.uid() and a.success;
+  select count(*) into v_failures from public.pin_attempts a
+   where a.auth_user_id = auth.uid() and not a.success
+     and a.at > greatest(coalesce(v_last_ok, '-infinity'), now() - interval '15 minutes');
+  if v_failures >= 5 then
+    raise exception 'Demasiados PIN incorrectos. Prueba de nuevo en unos minutos.' using errcode = '42501';
   end if;
-  return query
-    select s.id, s.full_name, s.role, s.weight, s.active
-      from public.staff s
+
+  if p_pin ~ '^\d{4}$' then
+    select * into v_staff from public.staff s
      where s.restaurant_id = p_restaurant_id
        and s.active
        and s.pin_hash is not null
        and s.pin_hash = extensions.crypt(p_pin, s.pin_hash)
+       and (not p_manager_only or s.role in ('owner', 'manager'))
      limit 1;
+  end if;
+
+  insert into public.pin_attempts (restaurant_id, auth_user_id, success)
+  values (p_restaurant_id, auth.uid(), v_staff.id is not null);
+  if v_staff.id is null then
+    return;
+  end if;
+
+  if v_device.role = 'manager' and v_staff.role in ('owner', 'manager') then
+    update public.bound_devices d set manager_unlocked_until = now() + interval '12 hours' where d.id = v_device.id;
+  end if;
+  return query select v_staff.id, v_staff.full_name, v_staff.role, v_staff.weight, v_staff.active;
 end;
+$$;
+
+-- «Bloquear PIN»: el dispositivo de gerente pierde los permisos hasta el siguiente PIN de gerente.
+create function public.lock_device_session()
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  update public.bound_devices set manager_unlocked_until = null where auth_user_id = auth.uid();
 $$;
 
 create function public.set_staff_pin(p_staff_id uuid, p_pin text)
@@ -724,6 +829,9 @@ begin
   if not public.tf_is_manager(p_restaurant_id) then
     raise exception 'Solo el gerente puede crear enlaces de vinculación' using errcode = '42501';
   end if;
+  if p_role not in ('waiter', 'kitchen') then
+    raise exception 'Para gerentes usa el QR de gerente: siempre pide segunda confirmación' using errcode = '22023';
+  end if;
   if p_ttl_minutes is null or p_ttl_minutes < 1 or p_ttl_minutes > 60 * 24 * 7 then
     raise exception 'Un enlace temporal dura entre 1 minuto y 7 días' using errcode = '22023';
   end if;
@@ -767,7 +875,7 @@ begin
   if not public.tf_is_manager(p_restaurant_id) then
     raise exception 'Solo el gerente puede renovar los QR' using errcode = '42501';
   end if;
-  if p_role not in ('waiter', 'kitchen') then
+  if p_role not in ('waiter', 'kitchen', 'manager') then
     raise exception 'Rol no válido' using errcode = '22023';
   end if;
   select coalesce(array_agg(l.id), '{}') into v_previous
@@ -784,7 +892,7 @@ begin
   end if;
   return query
     insert into public.device_links (restaurant_id, role, label, kind, token_hash, printed_token, created_by)
-    values (p_restaurant_id, p_role, case p_role when 'kitchen' then 'QR Cocina / Barra' else 'QR Sala' end,
+    values (p_restaurant_id, p_role, case p_role when 'kitchen' then 'QR Cocina / Barra' when 'manager' then 'QR Gerente' else 'QR Sala' end,
             'printed', encode(extensions.digest(v_token, 'sha256'), 'hex'), v_token, auth.uid())
     returning device_links.id, v_token, device_links.created_at, v_revoked_links, v_revoked_devices;
 end;
@@ -831,9 +939,46 @@ begin
 end;
 $$;
 
--- El dispositivo (sesión anónima de Supabase Auth) canjea el token y queda vinculado al local.
-create function public.redeem_device_link(p_token text, p_label text default null)
+-- Crea (o reactiva) el dispositivo de la sesión indicada. Interna.
+create function public.tf_bind_device(p_restaurant_id uuid, p_auth_user_id uuid, p_link_id uuid, p_label text, p_role text)
 returns public.bound_devices
+language sql
+security definer
+set search_path = ''
+as $$
+  insert into public.bound_devices (restaurant_id, auth_user_id, device_link_id, label, role, last_seen_at)
+  values (p_restaurant_id, p_auth_user_id, p_link_id, p_label, p_role, now())
+  on conflict (auth_user_id) do update
+    set restaurant_id = excluded.restaurant_id,
+        device_link_id = excluded.device_link_id,
+        label = excluded.label,
+        role = excluded.role,
+        revoked_at = null,
+        manager_unlocked_until = null,
+        last_seen_at = now()
+  returning *;
+$$;
+
+-- Vista pública de una solicitud de gerente (sin hash ni sesión). Interna.
+create function public.tf_manager_request_json(r public.manager_bind_requests)
+returns jsonb
+language sql
+stable
+set search_path = ''
+as $$
+  select jsonb_build_object(
+    'id', r.id, 'label', r.label,
+    'status', case when r.status = 'pending' and r.expires_at <= now() then 'expired' else r.status end,
+    'sent_to', r.sent_to, 'created_at', r.created_at, 'expires_at', r.expires_at,
+    'bound_device_id', r.bound_device_id);
+$$;
+
+-- El dispositivo (sesión anónima de Supabase Auth) canjea el token.
+--   Sala/cocina: queda vinculado al momento → {status: 'bound', device}.
+--   Gerente: solo se crea una solicitud y se envía un código al email del dueño
+--            → {status: 'pending_approval', request}.
+create function public.redeem_device_link(p_token text, p_label text default null)
+returns jsonb
 language plpgsql
 security definer
 set search_path = ''
@@ -841,6 +986,11 @@ as $$
 declare
   v_link public.device_links;
   v_device public.bound_devices;
+  v_label text;
+  v_owner_email text;
+  v_restaurant_name text;
+  v_code text;
+  v_request public.manager_bind_requests;
 begin
   if auth.uid() is null then
     raise exception 'Inicia sesión en el dispositivo antes de vincularlo' using errcode = '42501';
@@ -857,20 +1007,136 @@ begin
   if exists (select 1 from public.memberships where user_id = auth.uid()) then
     raise exception 'Esta sesión es de un gerente: usa un dispositivo sin sesión iniciada' using errcode = '42501';
   end if;
-
-  insert into public.bound_devices (restaurant_id, auth_user_id, device_link_id, label, role, last_seen_at)
-  values (v_link.restaurant_id, auth.uid(), v_link.id, coalesce(nullif(btrim(p_label), ''), v_link.label), v_link.role, now())
-  on conflict (auth_user_id) do update
-    set restaurant_id = excluded.restaurant_id,
-        device_link_id = excluded.device_link_id,
-        label = excluded.label,
-        role = excluded.role,
-        revoked_at = null,
-        last_seen_at = now()
-  returning * into v_device;
-
+  v_label := coalesce(nullif(btrim(p_label), ''), v_link.label);
   update public.device_links set used_at = now() where id = v_link.id;
-  return v_device;
+
+  if v_link.role <> 'manager' then
+    v_device := public.tf_bind_device(v_link.restaurant_id, auth.uid(), v_link.id, v_label, v_link.role);
+    return jsonb_build_object('status', 'bound', 'device', to_jsonb(v_device) - 'auth_user_id');
+  end if;
+
+  -- QR de gerente: segunda barrera.
+  select r.owner_email, r.name into v_owner_email, v_restaurant_name from public.restaurants r where r.id = v_link.restaurant_id;
+  if v_owner_email is null then
+    raise exception 'El local no tiene email del dueño: el gerente debe entrar con su cuenta' using errcode = '42501';
+  end if;
+  if (select count(*) from public.manager_bind_requests q
+       where q.device_link_id = v_link.id and q.status = 'pending' and q.expires_at > now()) >= 3 then
+    raise exception 'Ya hay varias solicitudes de gerente pendientes. Espera unos minutos o pide que las revisen.' using errcode = '23505';
+  end if;
+  v_code := lpad(((('x' || encode(extensions.gen_random_bytes(4), 'hex'))::bit(32)::bigint) % 1000000)::text, 6, '0');
+  insert into public.manager_bind_requests
+    (restaurant_id, device_link_id, auth_user_id, label, code_hash, sent_to, expires_at)
+  values
+    (v_link.restaurant_id, v_link.id, auth.uid(), v_label, extensions.crypt(v_code, extensions.gen_salt('bf', 8)),
+     left(split_part(v_owner_email, '@', 1), 1) || '***@' || split_part(v_owner_email, '@', 2),
+     now() + interval '10 minutes')
+  returning * into v_request;
+  insert into public.email_outbox (restaurant_id, to_email, subject, body)
+  values (v_link.restaurant_id, v_owner_email,
+          'Código para dar acceso de gerente a «' || v_label || '»',
+          'Alguien ha escaneado el QR de gerente de ' || v_restaurant_name || ' desde «' || v_label || '». '
+          || 'Si eres tú o lo autorizas, introduce este código en ese dispositivo: ' || v_code
+          || '. Caduca en 10 minutos. Si no lo reconoces, ignóralo y renueva el QR de gerente.');
+  return jsonb_build_object('status', 'pending_approval', 'request', public.tf_manager_request_json(v_request));
+end;
+$$;
+
+-- El dispositivo que pidió acceso confirma con el código del email.
+-- Devuelve {ok: true, device} o {ok: false, attempts_left}. Los fallos no hacen raise
+-- para que el intento cuente; al 5.º fallo la solicitud queda rechazada.
+create function public.confirm_manager_binding(p_request_id uuid, p_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_req public.manager_bind_requests;
+  v_device public.bound_devices;
+begin
+  select * into v_req from public.manager_bind_requests
+   where id = p_request_id and auth_user_id = auth.uid()
+   for update;
+  if v_req.id is null then
+    raise exception 'Solicitud no encontrada. Vuelve a escanear el QR de gerente.' using errcode = 'P0002';
+  end if;
+  if v_req.status <> 'pending' then
+    raise exception 'Esta solicitud ya está resuelta.' using errcode = '23505';
+  end if;
+  if v_req.expires_at <= now() then
+    raise exception 'La solicitud ha caducado. Vuelve a escanear el QR de gerente.' using errcode = '42501';
+  end if;
+  if not exists (select 1 from public.device_links l where l.id = v_req.device_link_id and l.revoked_at is null) then
+    raise exception 'Este QR ya no es válido. Pide al gerente el QR nuevo.' using errcode = '42501';
+  end if;
+  if v_req.code_hash <> extensions.crypt(coalesce(btrim(p_code), ''), v_req.code_hash) then
+    update public.manager_bind_requests
+       set attempts = attempts + 1,
+           status = case when attempts + 1 >= 5 then 'rejected' else status end
+     where id = v_req.id;
+    return jsonb_build_object('ok', false, 'attempts_left', greatest(0, 5 - (v_req.attempts + 1)));
+  end if;
+  v_device := public.tf_bind_device(v_req.restaurant_id, v_req.auth_user_id, v_req.device_link_id, v_req.label, 'manager');
+  update public.manager_bind_requests set status = 'approved', bound_device_id = v_device.id where id = v_req.id;
+  return jsonb_build_object('ok', true, 'device', to_jsonb(v_device) - 'auth_user_id');
+end;
+$$;
+
+-- Estado de una solicitud: para el dispositivo que la hizo (y su dispositivo si se aprobó).
+create function public.get_manager_bind_request(p_request_id uuid)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_req public.manager_bind_requests;
+begin
+  select * into v_req from public.manager_bind_requests where id = p_request_id and auth_user_id = auth.uid();
+  if v_req.id is null then
+    raise exception 'Solicitud no encontrada. Vuelve a escanear el QR de gerente.' using errcode = 'P0002';
+  end if;
+  return jsonb_build_object(
+    'request', public.tf_manager_request_json(v_req),
+    'device', (select to_jsonb(d) - 'auth_user_id' from public.bound_devices d
+                where d.id = v_req.bound_device_id and d.revoked_at is null));
+end;
+$$;
+
+-- Un gerente conectado (y desbloqueado) aprueba o rechaza una solicitud.
+create function public.decide_manager_bind_request(p_request_id uuid, p_approve boolean)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_req public.manager_bind_requests;
+  v_device public.bound_devices;
+begin
+  select * into v_req from public.manager_bind_requests where id = p_request_id for update;
+  if v_req.id is null or not public.tf_is_manager(v_req.restaurant_id) then
+    raise exception 'Solicitud no encontrada' using errcode = 'P0002';
+  end if;
+  if v_req.status <> 'pending' then
+    raise exception 'Esta solicitud ya está resuelta.' using errcode = '23505';
+  end if;
+  if v_req.expires_at <= now() then
+    raise exception 'La solicitud ha caducado. Vuelve a escanear el QR de gerente.' using errcode = '42501';
+  end if;
+  if not p_approve then
+    update public.manager_bind_requests set status = 'rejected', decided_by = auth.uid() where id = v_req.id;
+    return;
+  end if;
+  if not exists (select 1 from public.device_links l where l.id = v_req.device_link_id and l.revoked_at is null) then
+    raise exception 'Este QR ya no es válido. Pide al gerente el QR nuevo.' using errcode = '42501';
+  end if;
+  v_device := public.tf_bind_device(v_req.restaurant_id, v_req.auth_user_id, v_req.device_link_id, v_req.label, 'manager');
+  update public.manager_bind_requests
+     set status = 'approved', bound_device_id = v_device.id, decided_by = auth.uid()
+   where id = v_req.id;
 end;
 $$;
 
@@ -893,6 +1159,8 @@ revoke execute on all functions in schema public from public, anon;
 grant execute on all functions in schema public to authenticated;
 -- Funciones internas: solo se usan desde otras funciones security definer.
 revoke execute on function public.tf_revoke_devices_of_links(uuid[]) from authenticated;
+revoke execute on function public.tf_bind_device(uuid, uuid, uuid, text, text) from authenticated;
+revoke execute on function public.tf_manager_request_json(public.manager_bind_requests) from authenticated;
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Realtime
@@ -904,7 +1172,8 @@ begin
     alter publication supabase_realtime add table
       public.restaurants, public.floor_elements, public.table_groups,
       public.tickets, public.ticket_lines, public.payments, public.shifts,
-      public.staff, public.time_entries, public.bound_devices, public.menu_items;
+      public.staff, public.time_entries, public.bound_devices, public.menu_items,
+      public.manager_bind_requests;
   end if;
 end;
 $$;
