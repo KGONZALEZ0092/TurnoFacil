@@ -17,6 +17,8 @@ import { QrSheet } from "./features/devices/QrSheet";
 import { OnboardingForm } from "./features/onboarding/OnboardingForm";
 import { WelcomeGuide } from "./features/onboarding/WelcomeGuide";
 import { OfflineStatusBar } from "./features/offline/OfflineStatusBar";
+import { TeamPanel } from "./features/team/TeamPanel";
+import { ClockButton } from "./features/team/ClockButton";
 import { DEMO_RESTAURANT_ID } from "./repositories/demo/seed";
 import {
   LayoutGrid,
@@ -31,8 +33,6 @@ import {
   X,
   Check,
   KeyRound,
-  Coffee,
-  Play,
   LogOut,
   RotateCcw,
   Undo2,
@@ -268,7 +268,6 @@ export default function App() {
   const [pinLocked, setPinLocked] = useState(false);
   const [pinInput, setPinInput] = useState("");
   const [activeStaff, setActiveStaff] = useState(null);
-  const [isPaused, setIsPaused] = useState(false);
   const [view, setView] = useState("floor"); // 'floor' | 'kds' | 'cash' | 'team'
   const [toast, setToast] = useState(null);
 
@@ -441,7 +440,7 @@ export default function App() {
       setFloorDraft(null);
       setSelectedEditId(null);
       setView(role === "kitchen" ? "kds" : "floor");
-      if (member) showToast(`Entrada fichada · ${member.fullName}`);
+      if (member) showToast(`Hola, ${member.fullName}`);
     },
     [repo, showToast]
   );
@@ -1328,18 +1327,7 @@ export default function App() {
                 {activeStaff.fullName}
               </span>
             )}
-            <button
-              type="button"
-              onClick={() => setIsPaused((p) => !p)}
-              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-bold ${
-                isPaused
-                  ? "border-sky-400 bg-sky-50 text-sky-800 dark:border-sky-700 dark:bg-sky-950/60 dark:text-sky-200"
-                  : "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-200"
-              }`}
-            >
-              {isPaused ? <Play className="h-3.5 w-3.5" /> : <Coffee className="h-3.5 w-3.5" />}
-              <span className="hidden sm:inline">{isPaused ? "Reanudar" : "Pausar"}</span>
-            </button>
+            {activeStaff && <ClockButton staff={activeStaff} onToast={showToast} />}
             <button
               type="button"
               onClick={() => {
@@ -1355,12 +1343,11 @@ export default function App() {
               type="button"
               onClick={() => {
                 setAccessRole(null);
-                if (activeStaff) showToast(`Salida fichada · ${activeStaff.fullName}`);
               }}
               className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-bold text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
             >
               <LogOut className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Salida</span>
+              <span className="hidden sm:inline">Salir</span>
             </button>
             <button
               type="button"
@@ -2018,6 +2005,8 @@ export default function App() {
           {/* VISTA EQUIPO */}
           {view === "team" && accessRole === "manager" && (
             <div className="space-y-4">
+              <TeamPanel onToast={showToast} />
+
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
                 <div>
                   <h3 className="text-sm font-extrabold">Modo sin pantalla en cocina (BYOD)</h3>

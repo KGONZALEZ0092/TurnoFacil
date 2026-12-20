@@ -107,6 +107,13 @@ describe.skipIf(!URL_ || !SECRET)("SupabaseRepository contra el esquema real (Po
     const entries = await phone.listTimeEntries({ from: t0, to: new Date(Date.now() + 60_000).toISOString(), staffId: carlos.id });
     expect(entries.map((e) => e.action)).toEqual(["in", "pause", "resume", "out"]);
 
+    // Cuadrante: el gerente asigna turnos; el camarero lo ve pero no lo cambia.
+    const shift = await owner.upsertRotaShift({ staffId: carlos.id, date: "2027-01-04", slot: "night" });
+    expect(shift).toMatchObject({ date: "2027-01-04", slot: "night" });
+    await expect(owner.upsertRotaShift({ staffId: carlos.id, date: "2027-01-04", slot: "night" })).rejects.toThrow(/ya tiene ese turno/);
+    expect((await phone.listRotaShifts({ from: "2027-01-04", to: "2027-01-10" })).map((s) => s.id)).toEqual([shift.id]);
+    await expect(phone.upsertRotaShift({ staffId: carlos.id, date: "2027-01-05", slot: "morning" })).rejects.toBeInstanceOf(RepositoryError);
+
     // El camarero no edita el plano ni cierra caja.
     await expect(phone.deleteFloorElement(m2.id)).rejects.toBeInstanceOf(RepositoryError);
     await expect(phone.closeShift("equal")).rejects.toThrow(/Solo el gerente/);

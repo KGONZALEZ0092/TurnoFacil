@@ -60,7 +60,8 @@ declare
     'bound_devices.device_label', 'bound_devices.device_fingerprint', 'bound_devices.last_seen_at',
     'bound_devices.revoked_at', 'bound_devices.battery_level', 'bound_devices.battery_charging',
     'pin_auth_attempts.restaurant_id', 'pin_auth_attempts.actor_user_id', 'pin_auth_attempts.device_key',
-    'pin_auth_attempts.success', 'pin_auth_attempts.reason', 'pin_auth_attempts.created_at'];
+    'pin_auth_attempts.success', 'pin_auth_attempts.reason', 'pin_auth_attempts.created_at',
+    'shifts.restaurant_id', 'shifts.staff_id', 'shifts.starts_at', 'shifts.ends_at', 'shifts.zone_id'];
   -- Valores que TurnoFácil escribe en columnas de texto existentes.
   needed_values jsonb := '{
     "tables.status": ["free", "occupied", "bill_requested", "cleaning"],
@@ -447,6 +448,7 @@ alter table public.cash_shifts enable row level security;
 alter table public.payments enable row level security;
 alter table public.tip_allocations enable row level security;
 alter table public.staff_members enable row level security;
+alter table public.shifts enable row level security;
 alter table public.time_entries enable row level security;
 alter table public.time_entry_breaks enable row level security;
 alter table public.time_entry_corrections enable row level security;
@@ -489,6 +491,11 @@ create policy tf_orders_update on public.orders for update to authenticated
 create policy tf_order_items_all on public.order_items for all to authenticated
   using (public.tf_is_member(restaurant_id)) with check (public.tf_is_member(restaurant_id));
 
+-- Cuadrante: todo el equipo lo ve; lo edita el gerente.
+create policy tf_shifts_select on public.shifts for select to authenticated using (public.tf_is_member(restaurant_id));
+create policy tf_shifts_write on public.shifts for all to authenticated
+  using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
+
 create policy tf_staff_members_select on public.staff_members for select to authenticated using (public.tf_is_member(restaurant_id));
 create policy tf_staff_members_write on public.staff_members for all to authenticated
   using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
@@ -530,6 +537,7 @@ grant select, insert, update on public.tables to authenticated;
 grant select, insert, update, delete on public.table_groups to authenticated;
 grant select, insert, update on public.orders to authenticated;
 grant select, insert, update, delete on public.order_items to authenticated;
+grant select, insert, update, delete on public.shifts to authenticated;
 grant select (id, restaurant_id, user_id, full_name, role, active, hourly_tip_weight, created_at) on public.staff_members to authenticated;
 grant insert (restaurant_id, full_name, role, active, hourly_tip_weight) on public.staff_members to authenticated;
 grant update (full_name, role, active, hourly_tip_weight) on public.staff_members to authenticated;
@@ -1444,7 +1452,7 @@ begin
   end if;
   foreach t in array array['restaurants', 'tables', 'table_groups', 'orders', 'order_items', 'payments',
                            'cash_shifts', 'staff_members', 'time_entries', 'time_entry_breaks', 'bound_devices',
-                           'menu_items', 'manager_bind_requests', 'zones'] loop
+                           'menu_items', 'manager_bind_requests', 'zones', 'shifts'] loop
     if not exists (select 1 from pg_publication_tables
                     where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = t) then
       execute format('alter publication supabase_realtime add table public.%I', t);

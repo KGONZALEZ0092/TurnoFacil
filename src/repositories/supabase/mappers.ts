@@ -4,6 +4,7 @@
  * más lo que añade `supabase/migrations/20261220120000_turnofacil_sobre_esquema_existente.sql`.
  * Cuando el esquema crezca conviene sustituirlos por `supabase gen types typescript`.
  */
+import { shiftDate, slotOf, type RotaShift } from "../../domain/rota";
 import type {
   BoundDevice,
   DeviceLink,
@@ -215,6 +216,25 @@ export const toShift = (r: ShiftRow): Shift => ({
   openedAt: r.opened_at,
   closedAt: r.closed_at,
   tipSplitMode: r.tip_split_mode,
+});
+
+/** Tabla `shifts` (cuadrante): el día y el turno se deducen de la hora de inicio. */
+export interface RotaShiftRow {
+  id: string;
+  staff_id: string;
+  starts_at: string;
+  ends_at: string;
+  zone_id: string | null;
+}
+export const ROTA_COLUMNS = "id, staff_id, starts_at, ends_at, zone_id";
+export const toRotaShift = (r: RotaShiftRow): RotaShift => ({
+  id: r.id,
+  staffId: r.staff_id,
+  date: shiftDate(r.starts_at),
+  slot: slotOf(r.starts_at),
+  startsAt: r.starts_at,
+  endsAt: r.ends_at,
+  zoneId: r.zone_id,
 });
 
 /** Tabla `staff_members` (sin `pin_hash`, que nunca sale del servidor). */

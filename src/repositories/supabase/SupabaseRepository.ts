@@ -6,6 +6,7 @@ import { bindDeviceWithToken } from "./session";
 import { distributeTips } from "../../domain/tips";
 import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { workedHoursByStaff } from "../../domain/timeTracking";
+import { addDays, parseLocalDate, slotTimes, validateRotaShiftInput, type LocalDate, type RotaShift, type RotaShiftInput } from "../../domain/rota";
 import type {
   BoundDevice,
   CashSummary,
@@ -50,6 +51,9 @@ import {
   DEVICE_LINK_COLUMNS,
   STAFF_COLUMNS,
   TABLE_GROUP_COLUMNS,
+  ROTA_COLUMNS,
+  toRotaShift,
+  type RotaShiftRow,
   TICKET_SELECT,
   TIME_SESSION_SELECT,
   sessionsToTimeEntries,
@@ -98,6 +102,7 @@ const REALTIME_TABLES: Record<string, ChangedEntity> = {
   staff_members: "staff",
   time_entries: "time_entries",
   time_entry_breaks: "time_entries",
+  shifts: "rota",
   bound_devices: "devices",
   manager_bind_requests: "devices",
   menu_items: "menu",
@@ -607,6 +612,42 @@ export class SupabaseRepository implements Repository {
       const at = Date.parse(e.at);
       return at >= from && at <= to;
     });
+  }
+
+  // ─── Cuadrante ─────────────────────────────────────────────────────────────
+
+  async listRotaShifts(range: { from: LocalDate; to: LocalDate }): Promise<RotaShift[]> {
+    // Los turnos de madrugada cuentan para el día anterior: margen de un día por cada lado.
+    const rows = await this.run(
+      this.db
+        .from("shifts")
+        .select(ROTA_COLUMNS)
+        .eq("restaurant_id", this.restaurantId)
+        .gte("starts_at", parseLocalDate(addDays(range.from, -1)).toISOString())
+        .lt("starts_at", parseLocalDate(addDays(range.to, 2)).toISOString())
+        .order("starts_at")
+        .returns<RotaShiftRow[]>(),
+    );
+    return rows.map(toRotaShift).filter((s) => s.date >= range.from && s.date <= range.to);
+  }
+
+  async upsertRotaShift(input: RotaShiftInput): Promise<RotaShift> {
+    const error = validateRotaShiftInput(input);
+    if (error) throw new RepositoryError("invalid", error);
+    const sameDay = await this.listRotaShifts({ from: input.date, to: input.date });
+    if (sameDay.some((s) => s.staffId === input.staffId && s.slot === input.slot && s.id !== input.id)) {
+      throw new RepositoryError("conflict", "Esa persona ya tiene ese turno ese día");
+    }
+    const { startsAt, endsAt } = slotTimes(input.date, input.slot);
+    const values = { staff_id: input.staffId, starts_at: startsAt, ends_at: endsAt, zone_id: input.zoneId ?? null };
+    const q = input.id
+      ? this.db.from("shifts").update(values).eq("restaurant_id", this.restaurantId).eq("id", input.id)
+      : this.db.from("shifts").insert({ ...values, restaurant_id: this.restaurantId });
+    return toRotaShift(await this.run(q.select(ROTA_COLUMNS).single<RotaShiftRow>()));
+  }
+
+  async deleteRotaShift(shiftId: Id): Promise<void> {
+    await this.run(this.db.from("shifts").delete().eq("restaurant_id", this.restaurantId).eq("id", shiftId));
   }
 
   // ─── Dispositivos y QR ─────────────────────────────────────────────────────

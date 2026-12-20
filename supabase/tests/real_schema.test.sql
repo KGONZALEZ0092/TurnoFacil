@@ -179,6 +179,15 @@ select pg_temp.check((select count(*) = 1 and bool_and(clock_out is null and pau
 select pg_temp.check((select count(*) = 1 and bool_and(ended_at is not null) from public.time_entry_breaks), 'la pausa queda con su hora de inicio y fin');
 select pg_temp.check((select public.clock_staff(current_setting('tf.carlos')::uuid, 'out') ->> 'action') = 'out', 'salida devuelve el evento');
 select pg_temp.check((select clock_out is not null from public.time_entries), 'la salida cierra la sesión');
+-- Cuadrante: el camarero lo ve pero no lo edita.
+select pg_temp.expect_error($$ insert into public.shifts (restaurant_id, staff_id, starts_at, ends_at) values (current_setting('tf.rid')::uuid, current_setting('tf.carlos')::uuid, now(), now() + interval '8 hours') $$, '%row-level security%');
+reset role;
+insert into public.shifts (restaurant_id, staff_id, starts_at, ends_at) values (current_setting('tf.rid')::uuid, current_setting('tf.carlos')::uuid, now(), now() + interval '8 hours');
+set role authenticated;
+select pg_temp.check((select count(*) = 1 from public.shifts), 'el camarero ve el cuadrante de su local');
+update public.shifts set ends_at = ends_at + interval '1 hour';
+select pg_temp.check((select ends_at - starts_at = interval '8 hours' from public.shifts), 'el camarero no puede cambiar el cuadrante');
+
 -- Fichaje sin conexión: llega después con su hora real (máximo 12 h atrás, nunca antes del anterior).
 select pg_temp.expect_error($$ select public.clock_staff(current_setting('tf.marta')::uuid, 'in', now() - interval '13 hours') $$, '%no es válida%');
 select public.clock_staff(current_setting('tf.marta')::uuid, 'in', now() - interval '2 hours');

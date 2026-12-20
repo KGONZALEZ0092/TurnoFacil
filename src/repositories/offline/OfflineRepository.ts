@@ -33,6 +33,10 @@ import { RepositoryError, type ChangeListener, type ChangedEntity, type Checkout
  * descarta y queda en `failures` para avisar en pantalla.
  */
 
+/** Fichajes guardados para responder sin red (los últimos 40 días que se hayan consultado). */
+const TIME_POOL_KEY = "timeEntryPool";
+const TIME_POOL_DAYS = 40;
+
 export interface OfflineStorage {
   get(key: string): string | null;
   set(key: string, value: string): void;
@@ -328,8 +332,34 @@ export class OfflineRepository implements Repository {
   listStaff() {
     return this.read("listStaff", [], () => this.inner.listStaff());
   }
-  listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }) {
-    return this.read("listTimeEntries", [range], () => this.inner.listTimeEntries(range));
+  /**
+   * Los fichajes se piden con rangos que cambian a cada minuto, así que no se guardan por consulta
+   * sino en un único almacén de fichajes conocidos: sin red se responde filtrando ese almacén.
+   */
+  async listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]> {
+    this.ensureScope();
+    if (this.queue.length > 0 && this.canTryNetwork()) await this.flush();
+    if (this.queue.length === 0 && this.canTryNetwork()) {
+      try {
+        const value = await this.inner.listTimeEntries(range);
+        this.lastNetworkFailure = 0;
+        const inRange = (e: TimeEntry) => e.at >= range.from && e.at <= range.to && (!range.staffId || e.staffId === range.staffId);
+        const keepFrom = new Date(this.now() - TIME_POOL_DAYS * 86_400_000).toISOString();
+        this.cache.set(TIME_POOL_KEY, [...this.timePool().filter((e) => !inRange(e) && e.at >= keepFrom), ...clone(value)]);
+        this.persist();
+        return value;
+      } catch (err) {
+        if (!isNetworkError(err)) throw err;
+        this.networkFailed();
+      }
+    }
+    return this.timePool()
+      .filter((e) => e.at >= range.from && e.at <= range.to && (!range.staffId || e.staffId === range.staffId))
+      .sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  private timePool(): TimeEntry[] {
+    return clone((this.cache.get(TIME_POOL_KEY) as TimeEntry[] | undefined) ?? []);
   }
 
   // ─── Operaciones del servicio (se encolan sin red) ───────────────────────────
@@ -572,7 +602,7 @@ export class OfflineRepository implements Repository {
       () => this.inner.clock(staffId, action, opts),
       () => {
         const entry: TimeEntry = { id: this.newId(), staffId, action, at, correctionReason: null };
-        this.updateAll<TimeEntry[]>("listTimeEntries", (es) => [...es, entry]);
+        this.cache.set(TIME_POOL_KEY, [...this.timePool(), entry]);
         return { result: entry, op: { kind: "clock", label: "Fichaje", staffId, action, at }, changed: ["time_entries"] };
       },
     );
@@ -692,6 +722,12 @@ export class OfflineRepository implements Repository {
   getManagerBindRequest: Repository["getManagerBindRequest"] = (id) => this.inner.getManagerBindRequest(id);
   listManagerBindRequests: Repository["listManagerBindRequests"] = () => this.inner.listManagerBindRequests();
   decideManagerBindRequest: Repository["decideManagerBindRequest"] = (id, approve) => this.inner.decideManagerBindRequest(id, approve);
+  upsertRotaShift: Repository["upsertRotaShift"] = (input) => this.inner.upsertRotaShift(input);
+  deleteRotaShift: Repository["deleteRotaShift"] = (id) => this.inner.deleteRotaShift(id);
+
+  listRotaShifts(range: { from: string; to: string }) {
+    return this.read("listRotaShifts", [range], () => this.inner.listRotaShifts(range));
+  }
 
   subscribe(listener: ChangeListener): () => void {
     this.listeners.add(listener);

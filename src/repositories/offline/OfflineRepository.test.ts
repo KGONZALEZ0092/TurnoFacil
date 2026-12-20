@@ -103,13 +103,18 @@ describe("cola offline", () => {
     expect(repo.getOfflineStatus().pending).toBe(0);
   });
 
-  it("el fichaje sin red se sincroniza con su hora real", async () => {
+  it("el fichaje sin red se ve al momento y se sincroniza con su hora real", async () => {
     const repo = make();
     await repo.listStaff();
+    await repo.listTimeEntries({ from: new Date(NOW - 3_600_000 * 48).toISOString(), to: new Date(NOW).toISOString() });
     net.down = true;
     clock += 5 * 60_000;
     const at = new Date(clock).toISOString();
     await repo.clock("s2", "pause");
+    // Sin red, la pantalla de fichajes (con un rango nuevo cada vez) ya lo muestra.
+    const seen = await repo.listTimeEntries({ from: new Date(NOW - 3_600_000 * 48).toISOString(), to: new Date(clock + 60_000).toISOString() });
+    expect(seen.filter((e) => e.staffId === "s2").at(-1)).toMatchObject({ action: "pause", at });
+    expect(seen.some((e) => e.staffId === "s1")).toBe(true);
     clock += 20 * 60_000;
     net.down = false;
     await repo.flush();

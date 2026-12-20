@@ -31,6 +31,7 @@ import type {
   Zone,
 } from "../domain/types";
 import type { MenuItemInput } from "../domain/menu";
+import type { LocalDate, RotaShift, RotaShiftInput } from "../domain/rota";
 
 /**
  * Contrato único de acceso a datos. La UI solo habla con esta interfaz, así
@@ -112,6 +113,13 @@ export interface Repository {
   clock(staffId: Id, action: ClockAction, opts?: { at?: IsoDateTime }): Promise<TimeEntry>;
   listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]>;
 
+  // Cuadrante (turnos planificados; editar: solo gerente)
+  /** Turnos entre dos días (incluidos), por fecha del cuadrante. */
+  listRotaShifts(range: { from: LocalDate; to: LocalDate }): Promise<RotaShift[]>;
+  /** Asigna (o cambia) un turno. No admite dos turnos iguales de la misma persona el mismo día. */
+  upsertRotaShift(input: RotaShiftInput): Promise<RotaShift>;
+  deleteRotaShift(shiftId: Id): Promise<void>;
+
   // Dispositivos y QR de vinculación (gestión: solo gerente)
   listDevices(): Promise<BoundDevice[]>;
   revokeDevice(deviceId: Id): Promise<void>;
@@ -182,7 +190,8 @@ export type ChangedEntity =
   | "staff"
   | "time_entries"
   | "devices"
-  | "menu";
+  | "menu"
+  | "rota";
 
 export type ChangeListener = (entity: ChangedEntity) => void;
 

@@ -1,3 +1,4 @@
+import { addDays, toLocalDate, weekStart } from "../../domain/rota";
 import { beforeEach, describe, expect, it } from "vitest";
 import { RepositoryError } from "../Repository";
 import { DemoMemoryRepository } from "./DemoMemoryRepository";
@@ -375,5 +376,34 @@ describe("DemoMemoryRepository · alta con código de activación", () => {
     await expect(repo.activateRestaurant(input({ managerPin: "1234" }))).rejects.toMatchObject({ message: expect.stringMatching(/fácil/) });
     expect((await repo.getRestaurant()).name).toBe("Bar La Esquina");
     expect(repo.demoActivationCode()).toBe("TF-ALTA-0001");
+  });
+});
+
+describe("DemoMemoryRepository · cuadrante", () => {
+  let repo: DemoMemoryRepository;
+  beforeEach(() => {
+    repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => NOW });
+  });
+
+  it("la demo trae cuadrante de tres semanas y fichajes de días anteriores", async () => {
+    const today = toLocalDate(new Date(NOW));
+    const monday = weekStart(today);
+    const week = await repo.listRotaShifts({ from: monday, to: addDays(monday, 6) });
+    expect(week.length).toBeGreaterThan(10);
+    const history = await repo.listTimeEntries({ from: new Date(NOW - 7 * 86_400_000).toISOString(), to: new Date(NOW).toISOString() });
+    expect(history.filter((e) => e.action === "out").length).toBeGreaterThan(3);
+  });
+
+  it("asigna, cambia y quita turnos; no repite el mismo turno el mismo día", async () => {
+    const date = "2027-01-04";
+    const s = await repo.upsertRotaShift({ staffId: "s1", date, slot: "morning" });
+    expect(s).toMatchObject({ date, slot: "morning", staffId: "s1" });
+    await expect(repo.upsertRotaShift({ staffId: "s1", date, slot: "morning" })).rejects.toMatchObject({ code: "conflict" });
+    const moved = await repo.upsertRotaShift({ id: s.id, staffId: "s1", date, slot: "night" });
+    expect(moved.slot).toBe("night");
+    expect(await repo.listRotaShifts({ from: date, to: date })).toHaveLength(1);
+    await repo.deleteRotaShift(s.id);
+    expect(await repo.listRotaShifts({ from: date, to: date })).toHaveLength(0);
+    await expect(repo.upsertRotaShift({ staffId: "s1", date: "4-1-2027", slot: "morning" })).rejects.toMatchObject({ code: "invalid" });
   });
 });

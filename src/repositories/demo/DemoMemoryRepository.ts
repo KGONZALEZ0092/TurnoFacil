@@ -1,6 +1,7 @@
 import { computeSettlement, linesSubtotal, summarizePayments } from "../../domain/checkout";
 import { isServiceable, normalizeElement } from "../../domain/floor";
 import { distributeTips } from "../../domain/tips";
+import { buildRotaShift, validateRotaShiftInput, type LocalDate, type RotaShift, type RotaShiftInput } from "../../domain/rota";
 import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { ALLOWED_CLOCK_ACTIONS, clockStateOf, workedHoursByStaff } from "../../domain/timeTracking";
 import {
@@ -150,7 +151,7 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
   }
 
   private emitAll(): void {
-    (["restaurant", "floor", "groups", "tickets", "payments", "shift", "staff", "time_entries", "devices", "menu"] as const).forEach((e) =>
+    (["restaurant", "floor", "groups", "tickets", "payments", "shift", "staff", "time_entries", "devices", "menu", "rota"] as const).forEach((e) =>
       this.emit(e),
     );
   }
@@ -604,6 +605,41 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
         .filter((e) => e.at >= range.from && e.at <= range.to && (!range.staffId || e.staffId === range.staffId))
         .sort((a, b) => a.at.localeCompare(b.at)),
     );
+  }
+
+  // ─── Cuadrante ─────────────────────────────────────────────────────────────
+
+  async listRotaShifts(range: { from: LocalDate; to: LocalDate }): Promise<RotaShift[]> {
+    return clone(
+      this.state.rota
+        .filter((s) => s.date >= range.from && s.date <= range.to)
+        .sort((a, b) => a.date.localeCompare(b.date) || a.startsAt.localeCompare(b.startsAt)),
+    );
+  }
+
+  async upsertRotaShift(input: RotaShiftInput): Promise<RotaShift> {
+    const error = validateRotaShiftInput(input);
+    if (error) throw new RepositoryError("invalid", error);
+    if (!this.state.staff.some((s) => s.id === input.staffId)) throw new RepositoryError("not_found", "Empleado no encontrado");
+    const duplicate = this.state.rota.find(
+      (s) => s.staffId === input.staffId && s.date === input.date && s.slot === input.slot && s.id !== input.id,
+    );
+    if (duplicate) throw new RepositoryError("conflict", "Esa persona ya tiene ese turno ese día");
+    const shift = buildRotaShift(input, input.id ?? this.newId("rota"));
+    if (input.id) {
+      const i = this.state.rota.findIndex((s) => s.id === input.id);
+      if (i < 0) throw new RepositoryError("not_found", "Turno no encontrado");
+      this.state.rota[i] = shift;
+    } else {
+      this.state.rota.push(shift);
+    }
+    this.emit("rota");
+    return clone(shift);
+  }
+
+  async deleteRotaShift(shiftId: Id): Promise<void> {
+    this.state.rota = this.state.rota.filter((s) => s.id !== shiftId);
+    this.emit("rota");
   }
 
   // ─── Dispositivos y QR ─────────────────────────────────────────────────────

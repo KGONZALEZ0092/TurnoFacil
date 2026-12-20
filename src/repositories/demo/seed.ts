@@ -1,3 +1,4 @@
+import { addDays, buildRotaShift, slotTimes, toLocalDate, weekStart, type RotaShift, type ShiftSlot } from "../../domain/rota";
 import type {
   BoundDevice,
   Id,
@@ -30,6 +31,8 @@ export interface DemoState {
   /** Solo en demo: PINs de ejemplo en memoria. En producción se guardan hasheados en servidor. */
   pins: Record<string, string>;
   timeEntries: TimeEntry[];
+  /** Cuadrante (turnos planificados). */
+  rota: RotaShift[];
   devices: BoundDevice[];
   deviceLinks: (DeviceLink & { token: string })[];
   /** Email del dueño: recibe los códigos para vincular dispositivos de gerente. */
@@ -54,7 +57,52 @@ export const DEMO_RESTAURANT_ID = "demo-bar-la-esquina";
 
 const minutesAgo = (min: number, now: number) => new Date(now - min * 60_000).toISOString();
 
+/** Plantilla semanal de la demo: persona → turno por día (0 = lunes). */
+const DEMO_ROTA: Record<string, Partial<Record<number, ShiftSlot>>> = {
+  s1: { 0: "morning", 1: "morning", 2: "morning", 3: "morning", 4: "morning" },
+  s2: { 1: "afternoon", 2: "afternoon", 3: "afternoon", 4: "afternoon", 5: "afternoon" },
+  s3: { 3: "night", 4: "night", 5: "night", 6: "night" },
+  s4: { 0: "morning", 2: "morning", 4: "afternoon", 5: "morning", 6: "afternoon" },
+};
+
+/** Cuadrante de la semana pasada, esta y la siguiente, y fichajes de los últimos días según él. */
+function demoRotaAndHistory(now: number): { rota: RotaShift[]; history: TimeEntry[] } {
+  const rota: RotaShift[] = [];
+  const history: TimeEntry[] = [];
+  const today = toLocalDate(new Date(now));
+  const monday = addDays(weekStart(today), -7);
+  for (let day = 0; day < 21; day++) {
+    const date = addDays(monday, day);
+    for (const [staffId, week] of Object.entries(DEMO_ROTA)) {
+      const slot = week[day % 7];
+      if (!slot) continue;
+      rota.push(buildRotaShift({ staffId, date, slot }, `rota_${staffId}_${date}_${slot}`));
+      // Fichajes reales de días pasados (con algún minuto de diferencia y una pausa).
+      if (date >= today) continue;
+      const { startsAt, endsAt } = slotTimes(date, slot);
+      const jitter = ((day * 7 + staffId.charCodeAt(1)) % 11) - 5;
+      const start = Date.parse(startsAt) + jitter * 60_000;
+      const end = Date.parse(endsAt) + (jitter + 4) * 60_000;
+      if (end > now - 8 * 60 * 60_000) continue; // las jornadas de hoy son las del ejemplo de abajo
+      const mid = start + (end - start) / 2;
+      const id = `teh_${staffId}_${date}`;
+      const at = (ms: number) => new Date(ms).toISOString();
+      history.push(
+        { id: `${id}_in`, staffId, action: "in", at: at(start), correctionReason: null },
+        { id: `${id}_p`, staffId, action: "pause", at: at(mid), correctionReason: null },
+        { id: `${id}_r`, staffId, action: "resume", at: at(mid + 25 * 60_000), correctionReason: null },
+        {
+          id: `${id}_out`, staffId, action: "out", at: at(end),
+          correctionReason: day === 3 && staffId === "s2" ? "Olvidó fichar la salida; la anota el gerente" : null,
+        },
+      );
+    }
+  }
+  return { rota, history };
+}
+
 export function createDemoState(now: number = Date.now()): DemoState {
+  const { rota, history } = demoRotaAndHistory(now);
   const el = (e: Omit<FloorElement, "rotationDeg" | "status"> & Partial<Pick<FloorElement, "rotationDeg" | "status">>): FloorElement => ({
     rotationDeg: 0,
     status: "free",
@@ -141,7 +189,9 @@ export function createDemoState(now: number = Date.now()): DemoState {
       { id: "s4", fullName: "Diego (Gerente)", role: "manager", weight: 1.1, active: true },
     ],
     pins: { s1: "1234", s2: "2345", s3: "3456", s4: "4567" },
+    rota,
     timeEntries: [
+      ...history,
       { id: "te1", staffId: "s1", action: "in", at: minutesAgo(390, now), correctionReason: null },
       { id: "te2", staffId: "s2", action: "in", at: minutesAgo(360, now), correctionReason: null },
       { id: "te3", staffId: "s3", action: "in", at: minutesAgo(300, now), correctionReason: null },
@@ -220,6 +270,7 @@ export function createNewRestaurantState(input: {
     staff: [{ id: "owner", fullName: `${input.ownerName.trim()} (Dueño)`, role: "owner", weight: 1, active: true }],
     pins: { owner: input.managerPin },
     timeEntries: [],
+    rota: [],
     devices: [],
     deviceLinks: [
       printed("qr_sala", "waiter", "QR Sala"),
