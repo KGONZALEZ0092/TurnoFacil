@@ -106,3 +106,68 @@ export function minutesByStaff(sessions: readonly WorkSession[]): Map<Id, number
   for (const s of sessions) m.set(s.staffId, (m.get(s.staffId) ?? 0) + s.workedMinutes);
   return m;
 }
+
+/** Corrección de una jornada por el gerente (o alta de una que no se fichó). */
+export interface SessionCorrection {
+  /** Id del fichaje de entrada de la jornada (`WorkSession.entries[0].id`); vacío = jornada nueva. */
+  sessionId?: Id;
+  staffId: Id;
+  start: IsoDateTime;
+  /** null solo si la jornada sigue abierta (se corrige únicamente la entrada). */
+  end: IsoDateTime | null;
+  breakMinutes: number;
+  reason: string;
+}
+
+export const MAX_SESSION_HOURS = 16;
+export const MIN_CORRECTION_REASON = 5;
+
+/** Id de la jornada a la que pertenece un fichaje de entrada. */
+export const sessionIdOf = (s: WorkSession): Id => s.entries[0].id;
+
+/**
+ * Reglas de una corrección (iguales en demo y en servidor): motivo obligatorio, salida después
+ * de la entrada, como mucho 16 h, pausas menores que la jornada y sin solaparse con otra jornada.
+ */
+export function validateSessionCorrection(
+  c: SessionCorrection,
+  current: WorkSession | null,
+  others: readonly WorkSession[],
+  now: number,
+): string | null {
+  if (c.reason.trim().length < MIN_CORRECTION_REASON) return "Escribe el motivo de la corrección";
+  const start = Date.parse(c.start);
+  const end = c.end === null ? now : Date.parse(c.end);
+  if (Number.isNaN(start) || Number.isNaN(end)) return "Horario no válido";
+  if (c.end === null && (!current || current.end !== null)) return "Indica la hora de salida";
+  if (start > now + 120_000 || end > now + 120_000) return "No se puede fichar en el futuro";
+  if (end <= start || end - start > MAX_SESSION_HOURS * 3_600_000) {
+    return "Horario no válido (la salida va después de la entrada y como mucho 16 h)";
+  }
+  if (!Number.isInteger(c.breakMinutes) || c.breakMinutes < 0 || c.breakMinutes * 60_000 >= end - start) {
+    return "Las pausas no pueden durar más que la jornada";
+  }
+  const overlaps = others.some((o) => {
+    if (o.staffId !== c.staffId) return false;
+    const oStart = Date.parse(o.start);
+    const oEnd = o.end === null ? now : Date.parse(o.end);
+    return oStart < end && start < oEnd;
+  });
+  return overlaps ? "Se solapa con otra jornada de esa persona" : null;
+}
+
+/** Fecha local + hora "HH:MM" → ISO. */
+function localIso(date: string, time: string): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const [hh, mm] = time.split(":").map(Number);
+  return new Date(y, m - 1, d, hh, mm).toISOString();
+}
+
+/** Salida: si la hora es anterior a la entrada, es del día siguiente (turno que pasa de medianoche). */
+export function correctionTimes(date: string, startTime: string, endTime: string | null): { start: string; end: string | null } {
+  const start = localIso(date, startTime);
+  if (endTime === null) return { start, end: null };
+  let end = localIso(date, endTime);
+  if (Date.parse(end) <= Date.parse(start)) end = new Date(Date.parse(end) + 86_400_000).toISOString();
+  return { start, end };
+}

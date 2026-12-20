@@ -19,6 +19,7 @@ import { OnboardingForm } from "./features/onboarding/OnboardingForm";
 import { WelcomeGuide } from "./features/onboarding/WelcomeGuide";
 import { OfflineStatusBar } from "./features/offline/OfflineStatusBar";
 import { TeamPanel } from "./features/team/TeamPanel";
+import { KioskScreen } from "./features/team/KioskScreen";
 import { ClockButton } from "./features/team/ClockButton";
 import { OrderHistory } from "./features/orders/OrderHistory";
 import { SettingsPanel } from "./features/settings/SettingsPanel";
@@ -314,6 +315,7 @@ export default function App() {
   // Alta de un local nuevo: null | "form" | { restaurantName, ownerName } (bienvenida)
   const [onboarding, setOnboarding] = useState(null);
   const [showQrSheet, setShowQrSheet] = useState(false);
+  const [showKiosk, setShowKiosk] = useState(false);
   const [enteredViaDevice, setEnteredViaDevice] = useState(false);
   // QR de gerente: solicitud pendiente de segunda barrera y desbloqueo con PIN de gerente
   const [pendingManager, setPendingManager] = useState(null);
@@ -885,6 +887,11 @@ export default function App() {
     return <QrSheet onClose={() => setShowQrSheet(false)} />;
   }
 
+  // Kiosco de fichaje por PIN (tablet compartida). Solo en un dispositivo del local.
+  if (showKiosk) {
+    return <KioskScreen restaurantName={restaurant?.name ?? ""} onExit={() => setShowKiosk(false)} />;
+  }
+
   // Alta de un local nuevo con código de activación y bienvenida
   if (onboarding && !accessRole) {
     return (
@@ -1266,6 +1273,16 @@ export default function App() {
                 <Sparkles className="h-3.5 w-3.5 text-emerald-500" />
                 Demo guiada (Bar La Esquina)
               </button>
+              {(repo.kind === "demo" || (deviceSession && !thisDeviceRevoked)) && (
+                <button
+                  type="button"
+                  onClick={() => setShowKiosk(true)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white min-h-12 px-5 py-2 text-sm font-bold dark:border-slate-700 dark:bg-slate-900"
+                >
+                  <Clock className="h-3.5 w-3.5 text-indigo-500" />
+                  Kiosco de fichaje
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setOnboarding("form")}
@@ -2128,7 +2145,7 @@ export default function App() {
           {/* VISTA EQUIPO */}
           {view === "team" && accessRole === "manager" && (
             <div className="space-y-4">
-              <TeamPanel onToast={showToast} />
+              <TeamPanel onToast={showToast} onOpenKiosk={() => setShowKiosk(true)} />
 
 
               <DeviceAccessPanel onToast={showToast} onPrintSheet={() => setShowQrSheet(true)} />

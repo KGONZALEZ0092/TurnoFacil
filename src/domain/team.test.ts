@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { addDays, buildRotaShift, rotaGrid, shiftDate, slotOf, slotTimes, weekDays, weekStart } from "./rota";
-import { buildWorkSessions, minutesByStaff, timeSheetCsv } from "./timeReport";
+import { buildWorkSessions, correctionTimes, minutesByStaff, timeSheetCsv, validateSessionCorrection } from "./timeReport";
 import type { Staff, TimeEntry } from "./types";
 
 const local = (y: number, mo: number, d: number, h = 0, mi = 0) => new Date(y, mo - 1, d, h, mi).toISOString();
@@ -78,5 +78,29 @@ describe("ticket impreso", () => {
     ]);
     expect(r.subtotalCents).toBe(1830);
     expect(paymentReference("pay_6f1c-89ab-12cd")).toBe("AB12CD");
+  });
+});
+
+describe("corrección de jornadas", () => {
+  const now = Date.parse(local(2026, 12, 20, 12));
+  const base = { staffId: "s1", breakMinutes: 30, reason: "Se olvidó de fichar" };
+  const other = { staffId: "s1", start: local(2026, 12, 19, 9), end: local(2026, 12, 19, 14) } as never;
+
+  it("la salida antes que la entrada es del día siguiente", () => {
+    expect(correctionTimes("2026-12-18", "20:00", "02:30")).toEqual({ start: local(2026, 12, 18, 20), end: local(2026, 12, 19, 2, 30) });
+    expect(correctionTimes("2026-12-18", "09:00", "17:00").end).toBe(local(2026, 12, 18, 17));
+    expect(correctionTimes("2026-12-18", "09:00", null).end).toBeNull();
+  });
+
+  it("exige motivo, horario coherente, pausas menores que la jornada y sin solapes", () => {
+    const ok = { ...base, start: local(2026, 12, 18, 9), end: local(2026, 12, 18, 17) };
+    expect(validateSessionCorrection(ok, null, [other], now)).toBeNull();
+    expect(validateSessionCorrection({ ...ok, reason: "x" }, null, [], now)).toMatch(/motivo/);
+    expect(validateSessionCorrection({ ...ok, end: local(2026, 12, 18, 8) }, null, [], now)).toMatch(/Horario/);
+    expect(validateSessionCorrection({ ...ok, end: local(2026, 12, 19, 2) }, null, [], now)).toMatch(/16 h/);
+    expect(validateSessionCorrection({ ...ok, breakMinutes: 600 }, null, [], now)).toMatch(/pausas/);
+    expect(validateSessionCorrection({ ...ok, start: local(2026, 12, 20, 13), end: local(2026, 12, 20, 15) }, null, [], now)).toMatch(/futuro/);
+    expect(validateSessionCorrection({ ...ok, start: local(2026, 12, 19, 13), end: local(2026, 12, 19, 18) }, null, [other], now)).toMatch(/solapa/);
+    expect(validateSessionCorrection({ ...ok, end: null }, null, [], now)).toMatch(/salida/);
   });
 });

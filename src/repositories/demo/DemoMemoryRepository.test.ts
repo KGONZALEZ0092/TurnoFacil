@@ -432,3 +432,39 @@ describe("DemoMemoryRepository · histórico de pedidos", () => {
     expect(again[0].lines[0].priceCents).toBe(260);
   });
 });
+
+describe("DemoMemoryRepository · kiosco y correcciones", () => {
+  it("el kiosco ficha con PIN y rechaza un PIN incorrecto", async () => {
+    const repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => NOW });
+    await expect(repo.clockByPin("0000", "in")).rejects.toMatchObject({ code: "forbidden" });
+    // Carlos (1234) ya está trabajando en la demo: puede pausar, no volver a entrar.
+    await expect(repo.clockByPin("1234", "in")).rejects.toMatchObject({ code: "conflict" });
+    const r = await repo.clockByPin("1234", "pause");
+    expect(r.staff.fullName).toBe("Carlos (Sala)");
+    expect(r.entry.action).toBe("pause");
+  });
+
+  it("corrige una jornada con motivo, sin solapes, y deja el total bien", async () => {
+    const { buildWorkSessions, sessionIdOf } = await import("../../domain/timeReport");
+    const repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => NOW });
+    const week = await repo.listTimeEntries({ from: new Date(NOW - 7 * 86_400_000).toISOString(), to: new Date(NOW).toISOString(), staffId: "s1" });
+    const closed = buildWorkSessions(week, NOW).filter((s) => s.end !== null);
+    const target = closed[0];
+    const start = Date.parse(target.start);
+    const base = { sessionId: sessionIdOf(target), staffId: "s1", start: target.start, end: new Date(start + 8 * 3_600_000).toISOString(), breakMinutes: 30 };
+    await expect(repo.correctWorkSession({ ...base, reason: "ok" })).rejects.toMatchObject({ code: "invalid" });
+    await expect(repo.correctWorkSession({ ...base, breakMinutes: 9999, reason: "salió tarde" })).rejects.toMatchObject({ code: "invalid" });
+    await repo.correctWorkSession({ ...base, reason: "Salió más tarde y no fichó" });
+    const after = buildWorkSessions(
+      await repo.listTimeEntries({ from: new Date(NOW - 7 * 86_400_000).toISOString(), to: new Date(NOW).toISOString(), staffId: "s1" }),
+      NOW,
+    ).find((s) => s.start === target.start)!;
+    expect(after.workedMinutes).toBe(7 * 60 + 30);
+    expect(after.breakMinutes).toBe(30);
+    expect(after.correctionReason).toBe("Salió más tarde y no fichó");
+    // Una jornada nueva encima de otra se rechaza.
+    await expect(
+      repo.correctWorkSession({ staffId: "s1", start: target.start, end: new Date(start + 3_600_000).toISOString(), breakMinutes: 0, reason: "no fichó" }),
+    ).rejects.toMatchObject({ code: "conflict" });
+  });
+});

@@ -33,6 +33,7 @@ import type {
 } from "../domain/types";
 import type { MenuItemInput } from "../domain/menu";
 import type { LocalDate, RotaShift, RotaShiftInput } from "../domain/rota";
+import type { SessionCorrection } from "../domain/timeReport";
 
 /**
  * Contrato único de acceso a datos. La UI solo habla con esta interfaz, así
@@ -115,6 +116,13 @@ export interface Repository {
    */
   clock(staffId: Id, action: ClockAction, opts?: { at?: IsoDateTime }): Promise<TimeEntry>;
   listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]>;
+  /**
+   * Kiosco de fichaje (tablet compartida): comprueba el PIN y ficha en un solo paso en servidor.
+   * Cuenta como intento de PIN (bloqueo tras 5 fallos). Exige conexión.
+   */
+  clockByPin(pin: string, action: ClockAction): Promise<{ staff: Pick<Staff, "id" | "fullName">; entry: TimeEntry }>;
+  /** Solo gerente: corrige una jornada (o añade una que no se fichó) con motivo obligatorio. */
+  correctWorkSession(input: SessionCorrection): Promise<void>;
 
   // Cuadrante (turnos planificados; editar: solo gerente)
   /** Turnos entre dos días (incluidos), por fecha del cuadrante. */

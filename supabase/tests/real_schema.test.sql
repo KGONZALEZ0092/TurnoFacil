@@ -196,6 +196,28 @@ select public.clock_staff(current_setting('tf.marta')::uuid, 'out', now() - inte
 select pg_temp.check((select recorded_offline and clock_out - clock_in between interval '89 minutes' and interval '91 minutes' from public.time_entries where staff_id = current_setting('tf.marta')::uuid), 'el fichaje offline guarda su hora real y queda marcado');
 select pg_temp.expect_error($$ insert into public.time_entries (restaurant_id, staff_id) values (current_setting('tf.rid')::uuid, current_setting('tf.carlos')::uuid) $$, '%permission denied%');
 
+-- Kiosco: el PIN y el fichaje van juntos en servidor.
+select pg_temp.expect_error($$ select public.clock_staff_by_pin(current_setting('tf.rid')::uuid, '0000', 'in') $$, '%PIN no válido%');
+select pg_temp.check((select public.clock_staff_by_pin(current_setting('tf.rid')::uuid, '1234', 'in') ->> 'full_name') = 'Carlos', 'kiosco: el PIN identifica y ficha en un paso');
+select pg_temp.check((select count(*) = 1 from public.time_entries where staff_id = current_setting('tf.carlos')::uuid and clock_out is null), 'kiosco: la entrada queda abierta');
+select pg_temp.expect_error($$ select public.clock_staff_by_pin(current_setting('tf.rid')::uuid, '1234', 'in') $$, '%No se puede fichar%');
+select public.clock_staff_by_pin(current_setting('tf.rid')::uuid, '1234', 'out');
+
+-- Corrección de fichajes: solo el gerente y con motivo; queda el valor anterior.
+select set_config('tf.marta_entry', (select id::text from public.time_entries where staff_id = current_setting('tf.marta')::uuid), false);
+select pg_temp.expect_error($$ select public.correct_work_session(current_setting('tf.rid')::uuid, current_setting('tf.marta_entry')::uuid, current_setting('tf.marta')::uuid, now() - interval '3 hours', now() - interval '1 hour', 0, 'se olvidó') $$, '%Solo el gerente%');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+select pg_temp.expect_error($$ select public.correct_work_session(current_setting('tf.rid')::uuid, current_setting('tf.marta_entry')::uuid, current_setting('tf.marta')::uuid, now() - interval '3 hours', now() - interval '1 hour', 0, 'ok') $$, '%motivo%');
+select pg_temp.expect_error($$ select public.correct_work_session(current_setting('tf.rid')::uuid, current_setting('tf.marta_entry')::uuid, current_setting('tf.marta')::uuid, now() - interval '1 hour', now() - interval '3 hours', 0, 'se olvidó de fichar') $$, '%no válido%');
+select pg_temp.expect_error($$ select public.correct_work_session(current_setting('tf.rid')::uuid, current_setting('tf.marta_entry')::uuid, current_setting('tf.marta')::uuid, now() - interval '3 hours', now() - interval '1 hour', 120, 'se olvidó de fichar') $$, '%pausas%');
+select public.correct_work_session(current_setting('tf.rid')::uuid, current_setting('tf.marta_entry')::uuid, current_setting('tf.marta')::uuid, now() - interval '3 hours', now() - interval '1 hour', 15, 'Entró antes y no fichó');
+select pg_temp.check((select clock_out - clock_in = interval '2 hours' and break_minutes = 15 from public.time_entries where id = current_setting('tf.marta_entry')::uuid), 'la corrección cambia la jornada');
+select pg_temp.check((select count(*) = 1 and bool_and(prev_clock_out - prev_clock_in between interval '89 minutes' and interval '91 minutes' and reason = 'Entró antes y no fichó') from public.time_entry_corrections), 'la corrección guarda los valores anteriores y el motivo');
+select pg_temp.expect_error($$ select public.correct_work_session(current_setting('tf.rid')::uuid, null, current_setting('tf.marta')::uuid, now() - interval '2 hours', now() - interval '30 minutes', 0, 'jornada olvidada') $$, '%solapa%');
+select public.correct_work_session(current_setting('tf.rid')::uuid, null, current_setting('tf.marta')::uuid, now() - interval '30 hours', now() - interval '24 hours', 20, 'Ayer no fichó nada');
+select pg_temp.check((select count(*) = 2 from public.time_entries where staff_id = current_setting('tf.marta')::uuid), 'se puede añadir una jornada que no se fichó');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
+
 -- Cierre de turno
 select pg_temp.expect_error($$ select public.close_shift(current_setting('tf.rid')::uuid, 'hours', '[]') $$, '%Solo el gerente%');
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);

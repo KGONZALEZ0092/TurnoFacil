@@ -5,7 +5,8 @@ import { NowTab } from "./NowTab";
 import { RotaTab } from "./RotaTab";
 import { StaffTab } from "./StaffTab";
 import { TimesheetTab } from "./TimesheetTab";
-import { tabBtn } from "./ui";
+import { Tablet } from "lucide-react";
+import { bigBtn, tabBtn } from "./ui";
 
 type Tab = "now" | "timesheet" | "rota" | "staff";
 const TABS: { id: Tab; label: string }[] = [
@@ -16,21 +17,26 @@ const TABS: { id: Tab; label: string }[] = [
 ];
 
 /** Equipo (solo gerente): quién está trabajando, histórico de fichajes, cuadrante semanal y personas. */
-export function TeamPanel({ onToast }: { onToast: (msg: string) => void }) {
+export function TeamPanel({ onToast, onOpenKiosk }: { onToast: (msg: string) => void; onOpenKiosk: () => void }) {
   const [tab, setTab] = useState<Tab>("now");
   const { data: staff } = useRepoQuery(["staff"], (r) => r.listStaff(), [] as Staff[]);
 
   return (
     <div className="space-y-4">
-      <div className="flex gap-2 overflow-x-auto pb-1" role="tablist">
-        {TABS.map((t) => (
-          <button key={t.id} type="button" role="tab" aria-selected={tab === t.id} className={tabBtn(tab === t.id)} onClick={() => setTab(t.id)}>
-            {t.label}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-1 gap-2 overflow-x-auto pb-1" role="tablist">
+          {TABS.map((t) => (
+            <button key={t.id} type="button" role="tab" aria-selected={tab === t.id} className={tabBtn(tab === t.id)} onClick={() => setTab(t.id)}>
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <button type="button" className={bigBtn()} onClick={onOpenKiosk}>
+          <Tablet className="h-4 w-4" /> Abrir kiosco de fichaje
+        </button>
       </div>
       {tab === "now" && <NowTab staff={staff} />}
-      {tab === "timesheet" && <TimesheetTab staff={staff} />}
+      {tab === "timesheet" && <TimesheetTab staff={staff} onToast={onToast} />}
       {tab === "rota" && <RotaTab staff={staff} onToast={onToast} />}
       {tab === "staff" && <StaffTab staff={staff} onToast={onToast} />}
     </div>

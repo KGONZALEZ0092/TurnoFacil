@@ -54,6 +54,9 @@ declare
     'time_entries.id', 'time_entries.restaurant_id', 'time_entries.staff_id', 'time_entries.clock_in',
     'time_entries.clock_out', 'time_entries.break_minutes', 'time_entries.paused_at',
     'time_entry_corrections.time_entry_id', 'time_entry_corrections.reason', 'time_entry_corrections.created_at',
+    'time_entry_corrections.corrected_by_user_id', 'time_entry_corrections.prev_clock_in', 'time_entry_corrections.prev_clock_out',
+    'time_entry_corrections.prev_break_minutes', 'time_entry_corrections.new_clock_in', 'time_entry_corrections.new_clock_out',
+    'time_entry_corrections.new_break_minutes',
     'device_links.id', 'device_links.restaurant_id', 'device_links.role', 'device_links.token_hash',
     'device_links.label', 'device_links.expires_at', 'device_links.revoked_at', 'device_links.created_by',
     'bound_devices.id', 'bound_devices.restaurant_id', 'bound_devices.device_link_id', 'bound_devices.role',
@@ -88,7 +91,8 @@ declare
     'activate_restaurant', 'issue_activation_code', 'verify_staff_pin', 'lock_device_session', 'set_staff_pin', 'clock_staff',
     'checkout_table', 'close_shift', 'current_shift', 'delete_floor_elements', 'create_temporary_link',
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
-    'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat'];
+    'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat',
+    'clock_staff_by_pin', 'correct_work_session'];
 begin
   -- 1) Columnas
   foreach v in array required_cols loop
@@ -1411,6 +1415,108 @@ as $$
    where auth_user_id = auth.uid() and revoked_at is null;
 $$;
 
+
+-- Kiosco de fichaje: comprueba el PIN y ficha en un solo paso (una tablet compartida no puede
+-- fichar a nadie sin su PIN). Usa el mismo control de intentos que verify_staff_pin.
+create function public.clock_staff_by_pin(p_restaurant_id uuid, p_pin text, p_action text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_staff_id uuid;
+  v_full_name text;
+begin
+  select v.id, v.full_name into v_staff_id, v_full_name from public.verify_staff_pin(p_restaurant_id, p_pin, false) v;
+  if v_staff_id is null then
+    raise exception 'PIN no válido' using errcode = '42501';
+  end if;
+  return public.clock_staff(v_staff_id, p_action, null) || jsonb_build_object('full_name', v_full_name);
+end;
+$$;
+
+-- Corrección de una jornada por el gerente (o alta de una que no se fichó), con motivo obligatorio.
+-- Queda registrada en time_entry_corrections con los valores anteriores (requisito de la gestoría).
+create function public.correct_work_session(
+  p_restaurant_id uuid, p_entry_id uuid, p_staff_id uuid,
+  p_clock_in timestamptz, p_clock_out timestamptz, p_break_minutes integer, p_reason text)
+returns uuid
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_entry public.time_entries;
+  v_end timestamptz := coalesce(p_clock_out, now());
+begin
+  if not public.tf_is_manager(p_restaurant_id) then
+    raise exception 'Solo el gerente puede corregir fichajes' using errcode = '42501';
+  end if;
+  if not exists (select 1 from public.staff_members s where s.id = p_staff_id and s.restaurant_id = p_restaurant_id) then
+    raise exception 'Empleado no encontrado' using errcode = 'P0002';
+  end if;
+  if length(trim(coalesce(p_reason, ''))) < 5 then
+    raise exception 'Escribe el motivo de la corrección' using errcode = '22023';
+  end if;
+  if p_clock_in is null or p_clock_in > now() + interval '2 minutes' or v_end <= p_clock_in
+     or v_end > now() + interval '2 minutes' or v_end - p_clock_in > interval '16 hours' then
+    raise exception 'Horario no válido (la salida va después de la entrada y como mucho 16 h)' using errcode = '22023';
+  end if;
+  if coalesce(p_break_minutes, 0) < 0 or coalesce(p_break_minutes, 0) * interval '1 minute' >= v_end - p_clock_in then
+    raise exception 'Las pausas no pueden durar más que la jornada' using errcode = '22023';
+  end if;
+  if p_entry_id is not null then
+    select * into v_entry from public.time_entries e
+     where e.id = p_entry_id and e.restaurant_id = p_restaurant_id and e.staff_id = p_staff_id
+     for update;
+    if v_entry.id is null then
+      raise exception 'Jornada no encontrada' using errcode = 'P0002';
+    end if;
+    if p_clock_out is null and v_entry.clock_out is not null then
+      raise exception 'Indica la hora de salida' using errcode = '22023';
+    end if;
+  elsif p_clock_out is null then
+    raise exception 'Indica la hora de salida' using errcode = '22023';
+  end if;
+  if exists (
+    select 1 from public.time_entries e
+     where e.staff_id = p_staff_id and e.id is distinct from p_entry_id
+       and tstzrange(e.clock_in, coalesce(e.clock_out, now())) && tstzrange(p_clock_in, v_end)
+  ) then
+    raise exception 'Se solapa con otra jornada de esa persona' using errcode = '23P01';
+  end if;
+
+  if p_entry_id is null then
+    insert into public.time_entries (restaurant_id, staff_id, clock_in, clock_out, break_minutes, source)
+    values (p_restaurant_id, p_staff_id, p_clock_in, p_clock_out, coalesce(p_break_minutes, 0), 'pin')
+    returning * into v_entry;
+    insert into public.time_entry_corrections (restaurant_id, time_entry_id, corrected_by_user_id,
+      prev_clock_in, prev_clock_out, prev_break_minutes, new_clock_in, new_clock_out, new_break_minutes, reason)
+    values (p_restaurant_id, v_entry.id, auth.uid(), p_clock_in, null, 0, p_clock_in, p_clock_out,
+      coalesce(p_break_minutes, 0), trim(p_reason));
+    return v_entry.id;
+  end if;
+
+  insert into public.time_entry_corrections (restaurant_id, time_entry_id, corrected_by_user_id,
+    prev_clock_in, prev_clock_out, prev_break_minutes, new_clock_in, new_clock_out, new_break_minutes, reason)
+  values (p_restaurant_id, v_entry.id, auth.uid(), v_entry.clock_in, v_entry.clock_out, v_entry.break_minutes,
+    p_clock_in, p_clock_out, case when p_clock_out is null then v_entry.break_minutes else coalesce(p_break_minutes, 0) end,
+    trim(p_reason));
+  if p_clock_out is null then
+    -- Jornada en curso: solo se corrige la entrada (las pausas siguen como se ficharon).
+    update public.time_entries set clock_in = p_clock_in where id = v_entry.id;
+  else
+    -- Jornada cerrada: el total de pausas pasa a ser el indicado.
+    delete from public.time_entry_breaks b where b.time_entry_id = v_entry.id;
+    update public.time_entries
+       set clock_in = p_clock_in, clock_out = p_clock_out, break_minutes = coalesce(p_break_minutes, 0), paused_at = null
+     where id = v_entry.id;
+  end if;
+  return v_entry.id;
+end;
+$$;
+
 -- Permisos de ejecución: solo las funciones de TurnoFácil (no se tocan las *_rpc existentes).
 -- Supabase da EXECUTE a anon por defecto: se quita en todas; las internas tampoco para authenticated.
 do $grants$
@@ -1422,7 +1528,8 @@ declare
     'activate_restaurant', 'issue_activation_code', 'verify_staff_pin', 'lock_device_session', 'set_staff_pin', 'clock_staff',
     'current_shift', 'checkout_table', 'close_shift', 'delete_floor_elements', 'create_temporary_link',
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
-    'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat'];
+    'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat',
+    'clock_staff_by_pin', 'correct_work_session'];
 begin
   for f in select p.oid::regprocedure as sig, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
             where n.nspname = 'public' and p.proname = any (internal || client) loop

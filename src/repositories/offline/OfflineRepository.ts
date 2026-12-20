@@ -716,6 +716,9 @@ export class OfflineRepository implements Repository {
   lockSession: Repository["lockSession"] = () => this.inner.lockSession();
   upsertStaff: Repository["upsertStaff"] = (input) => this.inner.upsertStaff(input);
   setStaffPin: Repository["setStaffPin"] = (id, pin) => this.inner.setStaffPin(id, pin);
+  // El PIN se comprueba en servidor: el kiosco y las correcciones exigen conexión.
+  clockByPin: Repository["clockByPin"] = (pin, action) => this.inner.clockByPin(pin, action);
+  correctWorkSession: Repository["correctWorkSession"] = (input) => this.inner.correctWorkSession(input);
   listDevices: Repository["listDevices"] = () => this.inner.listDevices();
   revokeDevice: Repository["revokeDevice"] = (id) => this.inner.revokeDevice(id);
   listDeviceLinks: Repository["listDeviceLinks"] = (opts) => this.inner.listDeviceLinks(opts);

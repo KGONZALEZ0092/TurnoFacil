@@ -4,6 +4,7 @@ import { distributeTips } from "../../domain/tips";
 import { buildRotaShift, validateRotaShiftInput, type LocalDate, type RotaShift, type RotaShiftInput } from "../../domain/rota";
 import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { ALLOWED_CLOCK_ACTIONS, clockStateOf, workedHoursByStaff } from "../../domain/timeTracking";
+import { buildWorkSessions, sessionIdOf, validateSessionCorrection, type SessionCorrection } from "../../domain/timeReport";
 import {
   linkStatus,
   maskEmail,
@@ -609,6 +610,49 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
     this.state.timeEntries.push(entry);
     this.emit("time_entries");
     return clone(entry);
+  }
+
+  async clockByPin(pin: string, action: ClockAction): Promise<{ staff: Pick<Staff, "id" | "fullName">; entry: TimeEntry }> {
+    const staff = await this.verifyPin(pin);
+    if (!staff) throw new RepositoryError("forbidden", "PIN no válido");
+    const entry = await this.clock(staff.id, action);
+    return { staff: { id: staff.id, fullName: staff.fullName }, entry };
+  }
+
+  async correctWorkSession(c: SessionCorrection): Promise<void> {
+    if (!this.state.staff.some((s) => s.id === c.staffId)) throw new RepositoryError("not_found", "Empleado no encontrado");
+    const now = this.now();
+    const sessions = buildWorkSessions(this.state.timeEntries.filter((e) => e.staffId === c.staffId), now);
+    const current = c.sessionId ? sessions.find((s) => sessionIdOf(s) === c.sessionId) : null;
+    if (c.sessionId && !current) throw new RepositoryError("not_found", "Jornada no encontrada");
+    const error = validateSessionCorrection(c, current ?? null, sessions.filter((s) => s !== current), now);
+    if (error) throw new RepositoryError(error.includes("solapa") ? "conflict" : "invalid", error);
+    const reason = c.reason.trim();
+
+    if (current && c.end === null) {
+      // Jornada en curso: solo cambia la entrada (las pausas siguen como se ficharon).
+      const next = current.entries[1];
+      if (next && Date.parse(next.at) <= Date.parse(c.start)) throw new RepositoryError("invalid", "La entrada debe ser anterior a la primera pausa");
+      const entry = this.state.timeEntries.find((e) => e.id === current.entries[0].id)!;
+      Object.assign(entry, { at: new Date(Date.parse(c.start)).toISOString(), correctionReason: reason });
+    } else {
+      const drop = new Set(current?.entries.map((e) => e.id) ?? []);
+      this.state.timeEntries = this.state.timeEntries.filter((e) => !drop.has(e.id));
+      const start = Date.parse(c.start);
+      const end = Date.parse(c.end!);
+      const at = (ms: number) => new Date(ms).toISOString();
+      const add = (action: ClockAction, ms: number, why: string | null) =>
+        this.state.timeEntries.push({ id: this.newId("te"), staffId: c.staffId, action, at: at(ms), correctionReason: why });
+      add("in", start, reason);
+      if (c.breakMinutes > 0) {
+        // La pausa se coloca a mitad de jornada: solo importa su duración para el total.
+        const pauseAt = start + Math.round((end - start - c.breakMinutes * 60_000) / 2);
+        add("pause", pauseAt, null);
+        add("resume", pauseAt + c.breakMinutes * 60_000, null);
+      }
+      add("out", end, reason);
+    }
+    this.emit("time_entries");
   }
 
   async listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]> {

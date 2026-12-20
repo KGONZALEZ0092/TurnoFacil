@@ -113,6 +113,23 @@ describe.skipIf(!URL_ || !SECRET)("SupabaseRepository contra el esquema real (Po
     const entries = await phone.listTimeEntries({ from: t0, to: new Date(Date.now() + 60_000).toISOString(), staffId: carlos.id });
     expect(entries.map((e) => e.action)).toEqual(["in", "pause", "resume", "out"]);
 
+    // Kiosco: PIN y fichaje en un paso; corrección del gerente con motivo.
+    await expect(phone.clockByPin("0000", "in")).rejects.toThrow(/PIN no válido/);
+    const kiosk = await phone.clockByPin("4821", "in");
+    expect(kiosk.staff.id).toBe(carlos.id);
+    await phone.clockByPin("4821", "out");
+    const sessionEntries = await owner.listTimeEntries({ from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString(), staffId: carlos.id });
+    const firstIn = sessionEntries.find((e) => e.action === "in")!;
+    await expect(
+      phone.correctWorkSession({ sessionId: firstIn.id, staffId: carlos.id, start: new Date(Date.now() - 50 * 60_000).toISOString(), end: new Date(Date.now() - 40 * 60_000).toISOString(), breakMinutes: 0, reason: "prueba de camarero" }),
+    ).rejects.toThrow(/Solo el gerente/);
+    await owner.correctWorkSession({
+      staffId: carlos.id, start: new Date(Date.now() - 30 * 3_600_000).toISOString(), end: new Date(Date.now() - 24 * 3_600_000).toISOString(),
+      breakMinutes: 20, reason: "Ayer no fichó",
+    });
+    const yesterday = await owner.listTimeEntries({ from: new Date(Date.now() - 31 * 3_600_000).toISOString(), to: new Date(Date.now() - 23 * 3_600_000).toISOString(), staffId: carlos.id });
+    expect(yesterday.find((e) => e.action === "in")?.correctionReason).toBe("Ayer no fichó");
+
     // Cuadrante: el gerente asigna turnos; el camarero lo ve pero no lo cambia.
     const shift = await owner.upsertRotaShift({ staffId: carlos.id, date: "2027-01-04", slot: "night" });
     expect(shift).toMatchObject({ date: "2027-01-04", slot: "night" });

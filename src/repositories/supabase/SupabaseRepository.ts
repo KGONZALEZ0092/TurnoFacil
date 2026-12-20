@@ -7,6 +7,7 @@ import { distributeTips } from "../../domain/tips";
 import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { workedHoursByStaff } from "../../domain/timeTracking";
 import { addDays, parseLocalDate, slotTimes, validateRotaShiftInput, type LocalDate, type RotaShift, type RotaShiftInput } from "../../domain/rota";
+import type { SessionCorrection } from "../../domain/timeReport";
 import type {
   BoundDevice,
   CashSummary,
@@ -628,6 +629,29 @@ export class SupabaseRepository implements Repository {
       this.db.rpc("clock_staff", { p_staff_id: staffId, p_action: action, ...(opts.at && { p_at: opts.at }) }),
     )) as TimeEntryRow;
     return toTimeEntry(row);
+  }
+
+  async clockByPin(pin: string, action: ClockAction): Promise<{ staff: Pick<Staff, "id" | "fullName">; entry: TimeEntry }> {
+    if (!isValidPin(pin)) throw new RepositoryError("forbidden", "PIN no válido");
+    const row = (await this.run(
+      this.db.rpc("clock_staff_by_pin", { p_restaurant_id: this.restaurantId, p_pin: pin, p_action: action }),
+    )) as TimeEntryRow & { full_name: string };
+    return { staff: { id: row.staff_id, fullName: row.full_name }, entry: toTimeEntry(row) };
+  }
+
+  async correctWorkSession(c: SessionCorrection): Promise<void> {
+    await this.run(
+      this.db.rpc("correct_work_session", {
+        p_restaurant_id: this.restaurantId,
+        // Los fichajes de Supabase se identifican como `<id de la sesión>:in`.
+        p_entry_id: c.sessionId ? c.sessionId.replace(/:in$/, "") : null,
+        p_staff_id: c.staffId,
+        p_clock_in: c.start,
+        p_clock_out: c.end,
+        p_break_minutes: c.breakMinutes,
+        p_reason: c.reason.trim(),
+      }),
+    );
   }
 
   async listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]> {

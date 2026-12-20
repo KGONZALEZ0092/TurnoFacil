@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
-import { Download } from "lucide-react";
-import { addDays, buildWorkSessions, fmtMinutes, minutesByStaff, parseLocalDate, timeSheetCsv, toLocalDate, weekStart, type Staff, type TimeEntry } from "../../domain";
+import { Download, Pencil, Plus } from "lucide-react";
+import { CorrectionDialog } from "./CorrectionDialog";
+import { addDays, buildWorkSessions, fmtMinutes, minutesByStaff, parseLocalDate, timeSheetCsv, toLocalDate, weekStart, type Staff, type TimeEntry, type WorkSession } from "../../domain";
 import { useRepoQuery } from "../../repositories/react";
 import { bigBtn, card, downloadCsv, hhmm, shortDate, tabBtn } from "./ui";
 
@@ -30,7 +31,8 @@ export function presetRange(preset: Preset, today: string): { from: string; to: 
 }
 
 /** Histórico de fichajes por jornada, con totales por persona y CSV para la gestoría. */
-export function TimesheetTab({ staff }: { staff: Staff[] }) {
+export function TimesheetTab({ staff, onToast }: { staff: Staff[]; onToast: (msg: string) => void }) {
+  const [editing, setEditing] = useState<WorkSession | "new" | null>(null);
   const [preset, setPreset] = useState<Preset>("thisWeek");
   const [staffId, setStaffId] = useState<string>("all");
   const range = presetRange(preset, toLocalDate(new Date()));
@@ -90,6 +92,9 @@ export function TimesheetTab({ staff }: { staff: Staff[] }) {
           >
             <Download className="h-4 w-4" /> CSV gestoría
           </button>
+          <button type="button" className={bigBtn()} onClick={() => setEditing("new")}>
+            <Plus className="h-4 w-4" /> Añadir jornada
+          </button>
         </div>
         <p className="text-xs text-slate-500">
           Del {shortDate(parseLocalDate(range.from).toISOString())} al {shortDate(parseLocalDate(range.to).toISOString())}
@@ -122,6 +127,7 @@ export function TimesheetTab({ staff }: { staff: Staff[] }) {
                 <th className="px-4 py-3">Salida</th>
                 <th className="px-4 py-3">Pausas</th>
                 <th className="px-4 py-3">Total</th>
+                <th className="px-2 py-3" />
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -138,12 +144,20 @@ export function TimesheetTab({ staff }: { staff: Staff[] }) {
                   </td>
                   <td className="px-4 py-3 tabular-nums">{s.breakMinutes} min</td>
                   <td className="px-4 py-3 font-extrabold tabular-nums">{fmtMinutes(s.workedMinutes)}</td>
+                  <td className="px-2 py-1.5">
+                    <button type="button" className={bigBtn()} onClick={() => setEditing(s)} aria-label={`Corregir jornada de ${name.get(s.staffId) ?? ""}`}>
+                      <Pencil className="h-4 w-4" /> <span className="hidden sm:inline">Corregir</span>
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         )}
       </div>
+      {editing && (
+        <CorrectionDialog session={editing === "new" ? null : editing} staff={staff} onClose={() => setEditing(null)} onToast={onToast} />
+      )}
     </div>
   );
 }
