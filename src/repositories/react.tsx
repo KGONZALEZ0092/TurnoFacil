@@ -95,3 +95,8 @@ export function repoErrorMessage(err: unknown): string {
   if (err instanceof RepositoryError) return err.message;
   return "No se pudo completar la acción. Revisa la conexión.";
 }
+
+/** Solo alta de local (antes de que exista un local y, por tanto, un `Repository`). */
+export function OnboardingProvider({ onboarding, children }: { onboarding: OnboardingService; children: ReactNode }) {
+  return <OnboardingContext.Provider value={onboarding}>{children}</OnboardingContext.Provider>;
+}

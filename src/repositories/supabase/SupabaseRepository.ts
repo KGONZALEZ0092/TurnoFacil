@@ -2,7 +2,7 @@ import type { PostgrestError, RealtimeChannel, SupabaseClient } from "@supabase/
 import { computeSettlement, linesSubtotal, summarizePayments } from "../../domain/checkout";
 import { normalizeElement } from "../../domain/floor";
 import { linkStatus } from "../../domain/types";
-import { bindDeviceWithToken } from "./session";
+import { bindDeviceWithToken, confirmManagerBinding, getManagerBindRequest } from "./session";
 import { distributeTips } from "../../domain/tips";
 import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
 import { workedHoursByStaff } from "../../domain/timeTracking";
@@ -853,21 +853,11 @@ export class SupabaseRepository implements Repository {
   }
 
   async confirmManagerBinding(requestId: Id, code: string): Promise<BoundDevice> {
-    const res = (await this.run(
-      this.db.rpc("confirm_manager_binding", { p_request_id: requestId, p_code: code.trim() }),
-    )) as { ok: true; device: BoundDeviceRow } | { ok: false; attempts_left: number };
-    if (res.ok) return toBoundDevice(res.device);
-    if (res.attempts_left <= 0) throw new RepositoryError("forbidden", "Demasiados intentos. Vuelve a escanear el QR de gerente.");
-    const left = res.attempts_left;
-    throw new RepositoryError("invalid", `Código incorrecto. Te quedan ${left} ${left === 1 ? "intento" : "intentos"}.`);
+    return confirmManagerBinding(this.db, requestId, code);
   }
 
   async getManagerBindRequest(requestId: Id): Promise<{ request: ManagerBindRequest; device: BoundDevice | null }> {
-    const res = (await this.run(this.db.rpc("get_manager_bind_request", { p_request_id: requestId }))) as {
-      request: ManagerBindRequestRow;
-      device: BoundDeviceRow | null;
-    };
-    return { request: toManagerBindRequest(res.request), device: res.device ? toBoundDevice(res.device) : null };
+    return getManagerBindRequest(this.db, requestId);
   }
 
   async listManagerBindRequests(): Promise<ManagerBindRequest[]> {

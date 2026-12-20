@@ -39,7 +39,7 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
 - Legibilidad y objetivos táctiles grandes (uso rápido, manos húmedas).
 
 ## Estado actual del código
-- `src/App.jsx`: UI del prototipo (JS) **conectada al `Repository`** vía `src/repositories/react.tsx` (`useRepository`, `useRepoQuery`). `main.tsx` arranca con `DemoMemoryRepository`. Pendiente: pasar pantallas a componentes TS.
+- `src/App.jsx`: UI del prototipo (JS) **conectada al `Repository`** vía `src/repositories/react.tsx` (`useRepository`, `useRepoQuery`). `main.tsx` arranca la demo (`DemoMemoryRepository`) salvo con `VITE_BACKEND=supabase` (y URL/clave en `.env`): entonces `src/app/ProductionApp.tsx` decide el local antes de montar `App` (prop `production = { owner, device, onSignOut }`). `?demo` en la URL fuerza la demo. Pendiente: pasar pantallas a componentes TS.
 - `src/features/menu/MenuEditor.tsx`: gestión de la carta (solo gerente): alta, edición de precios, agotado y baja. Las líneas de comanda copian nombre y precio, así que cambiar o quitar un producto no altera lo ya pedido.
 - `src/features/devices/DeviceAccessPanel.tsx`: QR y dispositivos (solo gerente, en Equipo).
   - **QR impresos** por rol (Sala / Cocina): no caducan; se **renuevan** (el anterior deja de valer) con opción de desconectar también los dispositivos que entraron con QR anteriores.
@@ -49,8 +49,8 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
   - **QR Gerente** (solo impreso, sin enlaces temporales): escanearlo crea una *solicitud* (`manager_bind_requests`) que no da acceso. Se confirma con un código de 6 dígitos enviado al email del dueño (5 intentos, 10 min, ligado a la sesión que lo pidió) o con la aprobación de un gerente en Equipo. Renovar el QR anula las solicitudes pendientes.
   - Un dispositivo de gerente entra siempre con **PIN de gerente** (`verifyPin(pin, { managerOnly: true })`). En Supabase solo tiene permisos mientras está desbloqueado (`manager_unlocked_until`, 12 h); «Bloquear PIN» llama a `lockSession()`.
   - PIN: 5 fallos seguidos bloquean 15 min (`PIN_MAX_FAILURES`, `PIN_LOCK_MINUTES`). Un dispositivo vinculado no cambia de rol por el PIN.
-  - En demo el email del dueño se muestra en un «Buzón del dueño» (`DemoMemoryRepository.demoOutbox()`). En producción los correos se encolan en `email_outbox`: **falta la Edge Function que los envíe**.
-  - Pendiente: «Soy Gerente» sin dispositivo debe pasar a login con email en producción.
+  - En demo el email del dueño se muestra en un «Buzón del dueño» (`DemoMemoryRepository.demoOutbox()`). En producción se encolan en `email_outbox` y los envía la Edge Function `supabase/functions/send-email-outbox` (Resend; disparada por un Database Webhook; reserva cada fila con `sent_at` y descarta lo de más de 15 min).
+  - **Producción** (`ProductionApp.tsx`): sin sesión → entrada (QR para el equipo, enlace mágico para el dueño). Email sin local → alta (`OnboardingForm` con el email ya puesto). `/vincular?token` → nombre del dispositivo y `bindDeviceWithToken`; QR de gerente → código del email o aprobación (sondeo cada 5 s). El dispositivo se recuerda en `localStorage` `tf.device` (solo para la pantalla; el acceso real es la sesión). Si `tf_my_restaurants` sale vacío, el dispositivo fue desconectado: se cierra la sesión. En `App`, en producción, en sala se entra siempre con PIN y no hay «Demo guiada» ni selector de rol.
 - **Alta de local** (`src/features/onboarding/`, `src/domain/onboarding.ts`, `src/repositories/Onboarding.ts`): va aparte de `Repository` porque el local aún no existe (`useOnboarding()`).
   - Código de activación de un solo uso **generado por contador** (`TF-ALTA-0001`, `0002`…, `formatActivationCode`); en Supabase lo emite `issue_activation_code(email)` (solo service_role) y queda **ligado al email** de quien contrata (un contador se adivina). En demo `issueActivationCode()` y el formulario lo trae puesto.
   - Además: nombre del local, nombre y **email obligatorio** del dueño, PIN de gerente (se rechazan 1111/1234…).
@@ -87,5 +87,5 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
 - **Tamaño táctil:** botones ≥ 44–48 px (`min-h-11`/`min-h-12`; acciones principales `min-h-14`). Avisos (toast) arriba, sin tapar «Cobrar». En servicio, vista **Lista** de mesas (por defecto en móvil, se recuerda en `tf.serviceLayout`) o **Mapa**; «Unir mesas» es un modo (se tocan las mesas), sin casillas pequeñas.
 
 ## Comandos
-- `npm run dev` · `npm run build` (incluye `tsc -b`) · `npm test` (vitest) · `npm run test:db` (requiere Postgres local, vars `PG*`) · `npm run test:e2e:supabase` (además `POSTGREST_BIN`).
+- `npm run dev` · `npm run build` (incluye `tsc -b`) · `npm test` (vitest) · `npm run test:db` (requiere Postgres local, vars `PG*`) · `npm run test:e2e:supabase` (además `POSTGREST_BIN`) · `npm run test:e2e:prod` (app de producción en navegador, con Auth mínimo de `scripts/e2e-prod/`).
 - Supabase: `.env` con `VITE_SUPABASE_URL` y `VITE_SUPABASE_PUBLISHABLE_KEY` (ver `.env.example`). Nunca la `service_role` en el cliente.

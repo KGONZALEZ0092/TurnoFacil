@@ -12,12 +12,15 @@ const errText = "mt-1 text-xs font-bold text-rose-700 dark:text-rose-300";
 export function OnboardingForm({
   onDone,
   onCancel,
+  defaultEmail = "",
 }: {
   onDone: (result: ActivationResult, input: OnboardingInput) => void;
   onCancel: () => void;
+  /** En producción, el email con el que el dueño ya ha entrado. */
+  defaultEmail?: string;
 }) {
   const onboarding = useOnboarding();
-  const [form, setForm] = useState<OnboardingInput>({ activationCode: "", restaurantName: "", ownerName: "", ownerEmail: "", managerPin: "" });
+  const [form, setForm] = useState<OnboardingInput>({ activationCode: "", restaurantName: "", ownerName: "", ownerEmail: defaultEmail, managerPin: "" });
   const [pinRepeat, setPinRepeat] = useState("");
   const [errors, setErrors] = useState<Partial<Record<OnboardingField | "pinRepeat", string>>>({});
   const [serverError, setServerError] = useState<string | null>(null);

@@ -237,7 +237,11 @@ const SeatRing = memo(({ seats, shape, visible }) => {
   );
 });
 
-export default function App() {
+/**
+ * @param {{ production?: { owner: boolean; device: { deviceId: string; role: "waiter" | "kitchen" | "manager"; label: string } | null; onSignOut: () => void } | null }} [props]
+ *   En producción (Supabase): quién ha abierto la app. Sin `production`, es la demo.
+ */
+export default function App({ production = null } = {}) {
   const repo = useRepository();
 
   // Tema oscuro/claro persistido
@@ -311,7 +315,7 @@ export default function App() {
   const [bindLabel, setBindLabel] = useState("");
   const [bindError, setBindError] = useState(null);
   // Dispositivo vinculado en este navegador: { deviceId, role, label }
-  const [deviceSession, setDeviceSession] = useState(null);
+  const [deviceSession, setDeviceSession] = useState(() => production?.device ?? null);
   // Alta de un local nuevo: null | "form" | { restaurantName, ownerName } (bienvenida)
   const [onboarding, setOnboarding] = useState(null);
   const [showQrSheet, setShowQrSheet] = useState(false);
@@ -458,11 +462,16 @@ export default function App() {
   const enterRole = useCallback(
     async (role, viaDevice = false) => {
       const members = await repo.listStaff();
-      const member = members.find((s) => s.role === role) || members[0] || null;
+      // En producción nadie entra «como» otra persona: el dueño es él mismo y en sala cada uno teclea su PIN.
+      const member = production
+        ? production.owner
+          ? members.find((s) => s.role === "owner") || members.find((s) => s.role === "manager") || null
+          : null
+        : members.find((s) => s.role === role) || members[0] || null;
       setAccessRole(role);
       setEnteredViaDevice(viaDevice);
       setActiveStaff(member);
-      setPinLocked(false);
+      setPinLocked(Boolean(production && role === "waiter"));
       setPinInput("");
       setFloorMode("service");
       setFloorDraft(null);
@@ -470,7 +479,7 @@ export default function App() {
       setView(role === "kitchen" ? "kds" : "floor");
       if (member) showToast(`Hola, ${member.fullName}`);
     },
-    [repo, showToast]
+    [repo, showToast, production]
   );
 
   const handlePinVerify = useCallback(
@@ -1167,6 +1176,7 @@ export default function App() {
               <p className="text-sm text-slate-500 dark:text-slate-400">
                 {barName.trim() || "Tu bar"} · Acceso rápido por rol
               </p>
+              {!production && (
               <div className="mt-3 w-full max-w-xs">
                 <label htmlFor="demo-bar-name" className="sr-only">
                   Nombre de tu bar para la demo
@@ -1181,8 +1191,20 @@ export default function App() {
                   className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-center text-sm font-bold text-slate-900 shadow-sm outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
                 />
               </div>
+              )}
             </div>
 
+            {production?.owner && (
+              <button
+                type="button"
+                onClick={() => enterRole("manager")}
+                className="flex min-h-20 w-full items-center justify-center gap-3 rounded-2xl bg-indigo-600 px-6 text-lg font-extrabold text-white shadow"
+              >
+                <ShieldCheck className="h-7 w-7" /> Entrar como gerente
+              </button>
+            )}
+
+            {!production && (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <button
                 type="button"
@@ -1218,6 +1240,7 @@ export default function App() {
                 </div>
               </button>
             </div>
+            )}
 
             {deviceSession && (
               <div
@@ -1259,6 +1282,7 @@ export default function App() {
             )}
 
             <div className="flex flex-wrap justify-center gap-2">
+              {!production && (
               <button
                 type="button"
                 onClick={() => {
@@ -1273,6 +1297,7 @@ export default function App() {
                 <Sparkles className="h-3.5 w-3.5 text-emerald-500" />
                 Demo guiada (Bar La Esquina)
               </button>
+              )}
               {(repo.kind === "demo" || (deviceSession && !thisDeviceRevoked)) && (
                 <button
                   type="button"
@@ -1283,6 +1308,16 @@ export default function App() {
                   Kiosco de fichaje
                 </button>
               )}
+              {production ? (
+                <button
+                  type="button"
+                  onClick={() => production.onSignOut()}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white min-h-12 px-5 py-2 text-sm font-bold dark:border-slate-700 dark:bg-slate-900"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  {production.owner ? "Cerrar sesión" : "Desvincular este dispositivo"}
+                </button>
+              ) : (
               <button
                 type="button"
                 onClick={() => setOnboarding("form")}
@@ -1291,6 +1326,7 @@ export default function App() {
                 <Store className="h-3.5 w-3.5" />
                 Dar de alta mi local
               </button>
+              )}
               {repo.kind === "demo" &&
                 [
                   ["waiter", "Escanear QR Sala (demo)"],
@@ -2539,7 +2575,13 @@ export default function App() {
                 {enteredViaDevice && deviceSession?.role === "manager" ? "Desbloquear gerente" : "Cambiar de camarero"}
               </h3>
               <p className="text-xs text-slate-500">
-                {enteredViaDevice && deviceSession?.role === "manager" ? "Solo PIN de gerente · demo: 4567" : "Demo: 1234 · 2345 · 3456 · 4567"}
+                {production
+                  ? enteredViaDevice && deviceSession?.role === "manager"
+                    ? "Solo PIN de gerente"
+                    : "Teclea tu PIN de 4 dígitos"
+                  : enteredViaDevice && deviceSession?.role === "manager"
+                    ? "Solo PIN de gerente · demo: 4567"
+                    : "Demo: 1234 · 2345 · 3456 · 4567"}
               </p>
               <input
                 type="password"

@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { Id, RedeemResult, StaffRole } from "../../domain/types";
+import type { BoundDevice, Id, ManagerBindRequest, RedeemResult, StaffRole } from "../../domain/types";
 import { RepositoryError } from "../Repository";
 import { toBoundDevice, toManagerBindRequest, type BoundDeviceRow, type ManagerBindRequestRow } from "./mappers";
 
@@ -64,4 +64,32 @@ export async function sendDeviceHeartbeat(db: SupabaseClient, battery?: { pct: n
 
 export async function signOut(db: SupabaseClient): Promise<void> {
   await db.auth.signOut();
+}
+
+/** QR de gerente: confirma la solicitud con el código enviado al email del dueño. */
+export async function confirmManagerBinding(db: SupabaseClient, requestId: Id, code: string): Promise<BoundDevice> {
+  const { data, error } = await db.rpc("confirm_manager_binding", { p_request_id: requestId, p_code: code.trim() });
+  if (error) throw new RepositoryError(error.code === "42501" ? "forbidden" : "invalid", error.message);
+  const res = data as { ok: true; device: BoundDeviceRow } | { ok: false; attempts_left: number };
+  if (res.ok) return toBoundDevice(res.device);
+  if (res.attempts_left <= 0) throw new RepositoryError("forbidden", "Demasiados intentos. Vuelve a escanear el QR de gerente.");
+  const left = res.attempts_left;
+  throw new RepositoryError("invalid", `Código incorrecto. Te quedan ${left} ${left === 1 ? "intento" : "intentos"}.`);
+}
+
+/** Estado de una solicitud de gerente (por si otro gerente la aprueba mientras se espera). */
+export async function getManagerBindRequest(db: SupabaseClient, requestId: Id): Promise<{ request: ManagerBindRequest; device: BoundDevice | null }> {
+  const { data, error } = await db.rpc("get_manager_bind_request", { p_request_id: requestId });
+  if (error) throw new RepositoryError(error.code === "42501" ? "forbidden" : "not_found", error.message);
+  const res = data as { request: ManagerBindRequestRow; device: BoundDeviceRow | null };
+  return { request: toManagerBindRequest(res.request), device: res.device ? toBoundDevice(res.device) : null };
+}
+
+/** Quién hay en la sesión: nadie, un dispositivo (anónimo) o una persona con email. */
+export async function currentAuth(db: SupabaseClient): Promise<{ kind: "none" } | { kind: "device" } | { kind: "email"; email: string }> {
+  const { data } = await db.auth.getSession();
+  const user = data.session?.user;
+  if (!user) return { kind: "none" };
+  if (user.is_anonymous || !user.email) return { kind: "device" };
+  return { kind: "email", email: user.email };
 }
