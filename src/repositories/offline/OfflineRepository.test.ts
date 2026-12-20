@@ -122,6 +122,27 @@ describe("cola offline", () => {
     expect(entries.at(-1)).toMatchObject({ action: "pause", at });
   });
 
+  it("una pantalla que relee al recibir avisos durante la sincronización no duplica operaciones", async () => {
+    const repo = make();
+    await repo.listOpenTickets();
+    const menu = await repo.listMenuItems();
+    net.down = true;
+    await repo.addLine("m3", menu[0].id);
+    await repo.addLine("m3", menu[0].id);
+    net.down = false;
+    clock += 60_000;
+    // Como useRepoQuery: cada aviso de cambio vuelve a leer (el demo avisa de forma síncrona).
+    const reads: Promise<unknown>[] = [];
+    const off = repo.subscribe(() => {
+      reads.push(repo.listOpenTickets().catch(() => null));
+    });
+    await repo.flush();
+    await Promise.all(reads);
+    off();
+    const ticket = await server.getOpenTicket("m3");
+    expect(ticket?.lines.find((l) => l.menuItemId === menu[0].id)?.qty).toBe(2);
+  });
+
   it("si el servidor rechaza un cambio de la cola, se descarta y se avisa", async () => {
     const repo = make();
     const menu = await repo.listMenuItems();

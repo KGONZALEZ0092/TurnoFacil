@@ -45,3 +45,10 @@ export function sortMenu(items: readonly MenuItem[]): MenuItem[] {
     (a, b) => catIndex(a.category) - catIndex(b.category) || a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, "es"),
   );
 }
+
+/** Notas rápidas para la comanda, según la categoría que se está pidiendo. */
+export const QUICK_NOTES: Record<MenuCategory, readonly string[]> = {
+  drinks: ["sin hielo", "con hielo", "sin gas", "del tiempo", "con limón"],
+  tapas: ["para compartir", "sin gluten", "sin picante", "aparte"],
+  food: ["poco hecho", "al punto", "muy hecho", "sin gluten", "sin sal"],
+};

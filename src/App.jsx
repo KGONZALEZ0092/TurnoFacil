@@ -9,6 +9,7 @@ import {
   parseEurToCents,
   snapPct,
   summarizePayments,
+  QUICK_NOTES,
 } from "./domain";
 import { repoErrorMessage, useRepoQuery, useRepository } from "./repositories/react";
 import { MenuEditor } from "./features/menu/MenuEditor";
@@ -20,6 +21,7 @@ import { OfflineStatusBar } from "./features/offline/OfflineStatusBar";
 import { TeamPanel } from "./features/team/TeamPanel";
 import { ClockButton } from "./features/team/ClockButton";
 import { OrderHistory } from "./features/orders/OrderHistory";
+import { SettingsPanel } from "./features/settings/SettingsPanel";
 import { ReceiptDialog } from "./features/receipt/ReceiptDialog";
 import { buildReceipt } from "./domain";
 import { DEMO_RESTAURANT_ID } from "./repositories/demo/seed";
@@ -63,6 +65,7 @@ import {
   Save,
   RotateCw,
   BookOpen,
+  Settings,
   ReceiptEuro,
   Mail,
   Store,
@@ -508,9 +511,21 @@ export default function App() {
     [repo, runAction]
   );
 
+  // Nota rápida para el próximo producto que se pida (luego se borra sola).
+  const [pendingNote, setPendingNote] = useState(null);
+  const [customNoteOpen, setCustomNoteOpen] = useState(false);
+  useEffect(() => {
+    setPendingNote(null);
+    setCustomNoteOpen(false);
+  }, [activeTableId, category]);
   const addMenuItemToTable = useCallback(
-    (tableId, item) => runAction(() => repo.addLine(tableId, item.id, { staffId: activeStaff?.id })),
-    [repo, runAction, activeStaff]
+    async (tableId, item) => {
+      const note = pendingNote;
+      setPendingNote(null);
+      setCustomNoteOpen(false);
+      await runAction(() => repo.addLine(tableId, item.id, { staffId: activeStaff?.id, note: note ?? undefined }), note ? `${item.name} · ${note}` : undefined);
+    },
+    [repo, runAction, activeStaff, pendingNote]
   );
 
   const changeDraftQty = useCallback(
@@ -782,11 +797,6 @@ export default function App() {
     void runAction(() => (line.status === "ready" ? repo.reopenLine(line.id) : repo.markLineReady(line.id)));
   };
 
-  const toggleKitchenDisplay = () =>
-    runAction(
-      () => repo.updateSettings({ hasKitchenDisplay: !hasKitchenDisplay }),
-      !hasKitchenDisplay ? "Pantalla de cocina activada" : "Modo híbrido sin pantalla en cocina"
-    );
 
   const exportCsv = () => {
     const header = "id,mesa,metodo,subtotal_eur,propina_eur,tarjeta_eur,efectivo_eur,total_eur,fecha\n";
@@ -1299,6 +1309,7 @@ export default function App() {
           { id: "orders", label: "Pedidos", icon: ReceiptEuro },
           { id: "menu", label: "Carta", icon: BookOpen },
           { id: "team", label: "Equipo", icon: Users },
+          { id: "settings", label: "Ajustes", icon: Settings },
         ]
       : accessRole === "waiter"
         ? [
@@ -2066,7 +2077,10 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCloseShiftConfirm(true)}
+                  onClick={() => {
+                    setTipSplitMode(restaurant?.tipSplitMode ?? "hours");
+                    setCloseShiftConfirm(true);
+                  }}
                   className="rounded-xl bg-emerald-600 min-h-12 px-5 py-2.5 text-sm font-bold text-white"
                 >
                   Cerrar turno y repartir propinas
@@ -2105,6 +2119,9 @@ export default function App() {
           {/* VISTA PEDIDOS (solo gerente): histórico y reimpresión de tickets */}
           {view === "orders" && accessRole === "manager" && <OrderHistory restaurant={restaurant} staff={staff} />}
 
+          {/* VISTA AJUSTES (solo gerente) */}
+          {view === "settings" && accessRole === "manager" && <SettingsPanel onToast={showToast} />}
+
           {/* VISTA CARTA (solo gerente) */}
           {view === "menu" && accessRole === "manager" && <MenuEditor onToast={showToast} />}
 
@@ -2113,25 +2130,6 @@ export default function App() {
             <div className="space-y-4">
               <TeamPanel onToast={showToast} />
 
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-                <div>
-                  <h3 className="text-sm font-extrabold">Modo sin pantalla en cocina (BYOD)</h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Funciona en los móviles que ya tenéis; si desactivas la pantalla de cocina, el camarero puede marcar ítems como servidos y cobrar sin bloqueos.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={toggleKitchenDisplay}
-                  className={`rounded-xl min-h-12 px-4 py-2.5 text-sm font-extrabold ${
-                    hasKitchenDisplay
-                      ? "bg-emerald-600 text-white"
-                      : "bg-amber-500 text-slate-950"
-                  }`}
-                >
-                  {hasKitchenDisplay ? "Pantalla cocina: ON" : "Sin pantalla cocina"}
-                </button>
-              </div>
 
               <DeviceAccessPanel onToast={showToast} onPrintSheet={() => setShowQrSheet(true)} />
             </div>
@@ -2198,6 +2196,47 @@ export default function App() {
                 ))}
               </div>
 
+              <div className="mt-2 flex gap-1.5 overflow-x-auto pb-1" aria-label="Nota para el próximo producto">
+                {QUICK_NOTES[category]?.map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    aria-pressed={pendingNote === n}
+                    onClick={() => setPendingNote(pendingNote === n ? null : n)}
+                    className={`min-h-11 shrink-0 rounded-full border px-3.5 text-sm font-bold ${
+                      pendingNote === n
+                        ? "border-amber-500 bg-amber-400 text-slate-950"
+                        : "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200"
+                    }`}
+                  >
+                    {n}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setCustomNoteOpen((o) => !o)}
+                  className="min-h-11 shrink-0 rounded-full border border-slate-300 px-3.5 text-sm font-bold dark:border-slate-600"
+                >
+                  Otra nota…
+                </button>
+              </div>
+              {customNoteOpen && (
+                <input
+                  autoFocus
+                  maxLength={60}
+                  placeholder="Escribe la nota y toca el producto"
+                  value={pendingNote ?? ""}
+                  onChange={(e) => setPendingNote(e.target.value || null)}
+                  className="mt-1.5 min-h-12 w-full rounded-xl border border-amber-300 px-3 text-base dark:border-amber-800 dark:bg-slate-800"
+                  aria-label="Nota libre"
+                />
+              )}
+              {pendingNote && (
+                <p className="mt-1.5 rounded-xl bg-amber-100 px-3 py-2 text-sm font-bold text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+                  Toca el producto: irá con «{pendingNote}»
+                </p>
+              )}
+
               <div className="mt-2 grid grid-cols-2 gap-1.5">
                 {menuItems.filter((m) => m.category === category).length === 0 && (
                   <p className="col-span-2 py-2 text-center text-xs text-slate-500">No hay productos disponibles en esta categoría.</p>
@@ -2225,9 +2264,9 @@ export default function App() {
                         <div className="truncate font-bold">
                           {l.qty}× {l.name}
                         </div>
-                        <div className="text-[11px] text-slate-500">
+                        <div className="text-xs text-slate-500">
                           {l.status === "draft" ? "Sin enviar" : l.status === "ready" ? "Lista" : "En preparación"}
-                          {l.note ? ` · ${l.note}` : ""}
+                          {l.note && <span className="ml-1.5 rounded-md bg-amber-100 px-1.5 py-0.5 text-xs font-bold text-amber-900 dark:bg-amber-950 dark:text-amber-200">{l.note}</span>}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -2436,21 +2475,21 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setTipSplitMode("hours")}
-                  className={`flex-1 rounded-xl py-1.5 text-xs font-bold ${tipSplitMode === "hours" ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800"}`}
+                  className={`min-h-12 flex-1 rounded-xl py-2 text-sm font-bold ${tipSplitMode === "hours" ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800"}`}
                 >
                   Por horas
                 </button>
                 <button
                   type="button"
                   onClick={() => setTipSplitMode("weight")}
-                  className={`flex-1 rounded-xl py-1.5 text-xs font-bold ${tipSplitMode === "weight" ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800"}`}
+                  className={`min-h-12 flex-1 rounded-xl py-2 text-sm font-bold ${tipSplitMode === "weight" ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800"}`}
                 >
                   Por peso
                 </button>
                 <button
                   type="button"
                   onClick={() => setTipSplitMode("equal")}
-                  className={`flex-1 rounded-xl py-1.5 text-xs font-bold ${tipSplitMode === "equal" ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800"}`}
+                  className={`min-h-12 flex-1 rounded-xl py-2 text-sm font-bold ${tipSplitMode === "equal" ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800"}`}
                 >
                   Partes iguales
                 </button>

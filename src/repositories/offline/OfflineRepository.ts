@@ -619,6 +619,9 @@ export class OfflineRepository implements Repository {
     if (this.flushing) return this.flushing;
     if (this.queue.length === 0 || this.simulated || !this.browserOnline()) return Promise.resolve();
     this.flushing = (async () => {
+      // Primero se suelta el hilo: así `this.flushing` ya está asignado cuando el servidor avisa
+      // de un cambio (el demo avisa de forma síncrona) y una pantalla relee, y no se reenvía nada dos veces.
+      await Promise.resolve();
       this.emitStatus();
       let sent = 0;
       while (this.queue.length > 0) {
