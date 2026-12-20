@@ -333,7 +333,12 @@ export class SupabaseRepository implements Repository {
       );
     }
     await this.run(
-      this.db.from("floor_elements").update({ status: "occupied" }).eq("restaurant_id", this.restaurantId).eq("id", tableId).eq("status", "free"),
+      this.db
+        .from("floor_elements")
+        .update({ status: "occupied" })
+        .eq("restaurant_id", this.restaurantId)
+        .eq("id", tableId)
+        .in("status", ["free", "cleaning"]),
     );
     return (await this.getOpenTicket(tableId))!;
   }

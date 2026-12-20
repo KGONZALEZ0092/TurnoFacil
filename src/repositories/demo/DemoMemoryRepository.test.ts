@@ -39,6 +39,8 @@ describe("DemoMemoryRepository", () => {
     expect(pay).toMatchObject({ subtotalCents: 1270, tipCents: 130, cardCents: 1000, cashCents: 400, totalCents: 1400, tableLabel: "M3" });
     expect(await repo.getOpenTicket("m3")).toBeNull();
     expect((await repo.listFloorElements()).find((e) => e.id === "m3")?.status).toBe("cleaning");
+    await repo.addLine("m3", "d4");
+    expect((await repo.listFloorElements()).find((e) => e.id === "m3")?.status).toBe("occupied");
     expect(changes).toContain("payments");
   });
 

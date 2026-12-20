@@ -12,5 +12,5 @@ psql -q -v ON_ERROR_STOP=1 -d "$DB" -c "do \$\$ begin
   if not exists (select 1 from pg_roles where rolname = 'service_role') then create role service_role nologin bypassrls; end if;
 end \$\$;"
 grep -v '^create role' supabase/tests/supabase_stub.sql | psql -q -v ON_ERROR_STOP=1 -d "$DB"
-for f in supabase/migrations/*.sql; do psql -q -v ON_ERROR_STOP=1 -d "$DB" -f "$f"; done
+for f in supabase/draft/*.sql; do psql -q -v ON_ERROR_STOP=1 -d "$DB" -f "$f"; done
 psql -q -v ON_ERROR_STOP=1 -d "$DB" -f supabase/tests/rls_rpc.test.sql

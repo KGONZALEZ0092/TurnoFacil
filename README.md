@@ -16,7 +16,7 @@ npm run build          # typecheck + build de producción
 
 ## Supabase
 
-1. Aplica las migraciones de `supabase/migrations/` (SQL Editor del panel o `supabase db push`).
+1. El proyecto ya tiene su esquema (ver `supabase/SCHEMA_EXISTENTE.md`). La propuesta de `supabase/draft/` **no** se aplica tal cual.
 2. Activa **Authentication → Providers → Anonymous sign-ins**: los móviles y tablets de sala/cocina se vinculan con una sesión anónima + QR.
 3. El gerente entra con email; `create_restaurant('Nombre')` crea el local y le hace `owner`.
 
@@ -29,8 +29,8 @@ src/domain/          tipos + lógica pura (cobro, propinas, fichajes, KDS, plano
 src/repositories/    interfaz Repository
   demo/              DemoMemoryRepository (demo sin red)
   supabase/          SupabaseRepository (producción, RLS + Realtime)
-supabase/migrations/ esquema, RLS y RPC
-src/App.jsx          prototipo de UI (en migración)
+supabase/draft/      propuesta de esquema, RLS y RPC (referencia)
+src/App.jsx          UI (conectada al Repository; en migración a TS)
 ```
 
 Contexto completo del proyecto y reglas de trabajo: [`CLAUDE.md`](./CLAUDE.md).

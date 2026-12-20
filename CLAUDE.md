@@ -39,13 +39,14 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
 - Legibilidad y objetivos táctiles grandes (uso rápido, manos húmedas).
 
 ## Estado actual del código
-- `src/App.jsx`: **prototipo monolítico** (JS, estado propio en memoria). Aún NO usa el repositorio; se irá migrando pantalla a pantalla a TypeScript sobre `Repository`.
+- `src/App.jsx`: UI del prototipo (JS) **conectada al `Repository`** vía `src/repositories/react.tsx` (`useRepository`, `useRepoQuery`). `main.tsx` arranca con `DemoMemoryRepository`. Pendiente: pasar pantallas a componentes TS.
 - `src/domain/`: tipos y lógica pura (cobro, propinas, fichajes, KDS, plano). Sin dependencias de UI ni backend. Importes en céntimos.
 - `src/repositories/Repository.ts`: interfaz común, ligada a un `restaurantId`.
   - `demo/DemoMemoryRepository.ts` + `demo/seed.ts` (Bar La Esquina).
   - `supabase/SupabaseRepository.ts` (+ `mappers.ts`, `session.ts` para Auth/vinculación).
   - Cualquier operación nueva se añade a la interfaz y a **ambas** implementaciones, con test.
-- `supabase/migrations/`: esquema, RLS y RPC. Operaciones sensibles (PIN, cobro, cierre de turno, fichaje, vinculación) **solo** por RPC `security definer`.
+- **Supabase real**: ya tiene su propio esquema → ver `supabase/SCHEMA_EXISTENTE.md`. `SupabaseRepository` aún usa el esquema de la propuesta y **hay que adaptarlo** al real.
+- `supabase/draft/`: propuesta de esquema/RLS/RPC (no aplicar tal cual: choca con el esquema real). Operaciones sensibles (PIN, cobro, cierre de turno, fichaje, vinculación) **solo** por RPC `security definer`.
 - `supabase/tests/`: test de RLS/RPC contra Postgres local con stub de Supabase (`npm run test:db`).
 
 ## Comandos

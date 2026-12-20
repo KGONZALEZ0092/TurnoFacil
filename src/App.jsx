@@ -1,5 +1,17 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef, memo } from "react";
 import {
+  computeSettlement,
+  formatEur as fmtEur,
+  isStructuralShape,
+  kdsSeverity,
+  linesSubtotal,
+  normalizeElement,
+  parseEurToCents,
+  snapPct,
+  summarizePayments,
+} from "./domain";
+import { repoErrorMessage, useRepoQuery, useRepository } from "./repositories/react";
+import {
   LayoutGrid,
   ClipboardList,
   Wallet,
@@ -42,40 +54,10 @@ import {
   RotateCw,
 } from "lucide-react";
 
-const MENU_ITEMS = [
-  { id: "d1", name: "Caña Estrella", cat: "drinks", priceCents: 260, station: "bar" },
-  { id: "d2", name: "Copa Rioja", cat: "drinks", priceCents: 380, station: "bar" },
-  { id: "d3", name: "Refresco", cat: "drinks", priceCents: 280, station: "bar" },
-  { id: "d4", name: "Café Solo", cat: "drinks", priceCents: 160, station: "bar" },
-  { id: "f1", name: "Patatas Bravas", cat: "food", priceCents: 750, station: "kitchen" },
-  { id: "f2", name: "Croquetas (6u)", cat: "food", priceCents: 900, station: "kitchen" },
-  { id: "f3", name: "Tortilla Española", cat: "food", priceCents: 650, station: "kitchen" },
-  { id: "f4", name: "Pulpo a la Gallega", cat: "food", priceCents: 1650, station: "kitchen" },
-];
-
-const INITIAL_ZONES = [
-  { id: "salon", name: "Salón Interior" },
-  { id: "terraza", name: "Terraza" },
-];
-
-const INITIAL_TABLES = [
-  { id: "m1", zoneId: "salon", label: "M1", shape: "square", style: "standard", seats: 4, xPct: 8, yPct: 12, wPct: 16, hPct: 18, rot: 0, status: "occupied" },
-  { id: "m2", zoneId: "salon", label: "M2", shape: "round", style: "wood", seats: 4, xPct: 30, yPct: 12, wPct: 15, hPct: 19, rot: 0, status: "bill_requested" },
-  { id: "m3", zoneId: "salon", label: "M3", shape: "square", style: "standard", seats: 2, xPct: 52, yPct: 12, wPct: 13, hPct: 17, rot: 0, status: "free" },
-  { id: "m4", zoneId: "salon", label: "M4", shape: "rect", style: "standard", seats: 6, xPct: 8, yPct: 44, wPct: 22, hPct: 17, rot: 0, status: "free" },
-  { id: "m5", zoneId: "salon", label: "M5", shape: "square", style: "contrast", seats: 4, xPct: 36, yPct: 44, wPct: 16, hPct: 18, rot: 0, status: "free" },
-  { id: "b1", zoneId: "salon", label: "Barra Principal", shape: "bar", style: "wood", seats: 5, xPct: 68, yPct: 16, wPct: 24, hPct: 11, rot: 90, status: "occupied" },
-  { id: "c1", zoneId: "salon", label: "Columna", shape: "column", style: "contrast", seats: 0, xPct: 58, yPct: 50, wPct: 8, hPct: 11, rot: 0, status: "free" },
-  { id: "w1", zoneId: "salon", label: "Pared", shape: "wall", style: "standard", seats: 0, xPct: 8, yPct: 78, wPct: 56, hPct: 4, rot: 0, status: "free" },
-  { id: "t1", zoneId: "terraza", label: "T1", shape: "round", style: "wood", seats: 4, xPct: 12, yPct: 18, wPct: 16, hPct: 20, rot: 0, status: "occupied" },
-  { id: "t2", zoneId: "terraza", label: "T2", shape: "rect", style: "standard", seats: 6, xPct: 36, yPct: 18, wPct: 24, hPct: 18, rot: 0, status: "cleaning" },
-  { id: "bt1", zoneId: "terraza", label: "Barra Terraza", shape: "bar", style: "wood", seats: 4, xPct: 14, yPct: 58, wPct: 34, hPct: 11, rot: 0, status: "free" },
-];
-
 const SHAPE_OPTIONS = [
   { id: "square", label: "Cuadrada", defaultSeats: 4, defaultW: 16, defaultH: 18 },
   { id: "rect", label: "Rectangular", defaultSeats: 6, defaultW: 22, defaultH: 17 },
-  { id: "round", label: "Redonda", defaultSeats: 4, defaultW: 16, defaultH: 20 },
+  { id: "circle", label: "Redonda", defaultSeats: 4, defaultW: 16, defaultH: 20 },
   { id: "bar", label: "Barra", defaultSeats: 5, defaultW: 28, defaultH: 11 },
   { id: "wall", label: "Pared", defaultSeats: 0, defaultW: 36, defaultH: 4 },
   { id: "column", label: "Columna", defaultSeats: 0, defaultW: 8, defaultH: 11 },
@@ -93,8 +75,6 @@ const SIZE_PRESETS = [
   { id: "lg", label: "Grande", wPct: 25, hPct: 22 },
 ];
 
-const isStructuralShape = (shape) => shape === "wall" || shape === "column";
-
 const getStyleClasses = (style) => {
   if (style === "wood") {
     return "bg-amber-100/90 border-amber-700/70 text-amber-950 dark:bg-amber-950/60 dark:border-amber-500/70 dark:text-amber-100";
@@ -105,88 +85,11 @@ const getStyleClasses = (style) => {
   return "";
 };
 
-const clampPct = (val, min, max) => Math.max(min, Math.min(max, Number(val) || min));
-
-const INITIAL_STAFF = [
-  { id: "s1", fullName: "Carlos (Sala)", role: "waiter", pin: "1234", hoursWorked: 6.5, weight: 1.0 },
-  { id: "s2", fullName: "Elena (Cocina)", role: "kitchen", pin: "2345", hoursWorked: 6.0, weight: 1.0 },
-  { id: "s3", fullName: "Marta (Barra)", role: "waiter", pin: "3456", hoursWorked: 5.0, weight: 1.0 },
-  { id: "s4", fullName: "Diego (Gerente)", role: "manager", pin: "4567", hoursWorked: 7.0, weight: 1.1 },
-];
-
-const createInitialTickets = () => ({
-  m1: {
-    lastSentAt: new Date(Date.now() - 18 * 60000).toISOString(),
-    lines: [
-      { id: "l1", name: "Caña Estrella", priceCents: 260, qty: 2, station: "bar", status: "sent", readyAt: null },
-      { id: "l2", name: "Patatas Bravas", priceCents: 750, qty: 1, station: "kitchen", status: "sent", readyAt: null },
-    ],
-  },
-  m2: {
-    lastSentAt: new Date(Date.now() - 9 * 60000).toISOString(),
-    lines: [
-      { id: "l3", name: "Copa Rioja", priceCents: 380, qty: 3, station: "bar", status: "sent", readyAt: new Date().toISOString() },
-      { id: "l4", name: "Croquetas (6u)", priceCents: 900, qty: 1, station: "kitchen", status: "sent", readyAt: null },
-    ],
-  },
-  b1: {
-    lastSentAt: new Date(Date.now() - 14 * 60000).toISOString(),
-    lines: [
-      { id: "l5", name: "Café Solo", priceCents: 160, qty: 2, station: "bar", status: "sent", readyAt: null },
-    ],
-  },
-  t1: {
-    lastSentAt: new Date(Date.now() - 5 * 60000).toISOString(),
-    lines: [
-      { id: "l6", name: "Tortilla Española", priceCents: 650, qty: 1, station: "kitchen", status: "sent", readyAt: null },
-    ],
-  },
-});
-
-const createInitialPayments = () => [
-  {
-    id: "pay_1",
-    tableLabel: "M2",
-    method: "card",
-    subtotalCents: 2450,
-    tipCents: 200,
-    cardCents: 2650,
-    cashCents: 0,
-    totalCents: 2650,
-    paidAt: new Date(Date.now() - 45 * 60000).toISOString(),
-  },
-  {
-    id: "pay_2",
-    tableLabel: "T2",
-    method: "cash",
-    subtotalCents: 1800,
-    tipCents: 100,
-    cardCents: 0,
-    cashCents: 1900,
-    totalCents: 1900,
-    paidAt: new Date(Date.now() - 25 * 60000).toISOString(),
-  },
-];
-
-const INITIAL_DEVICES = [
-  { id: "dev_1", label: "Móvil Sala (Carlos)", role: "waiter", online: true, battery: 78, charging: false, lastSeen: "Ahora", revoked: false },
-  { id: "dev_2", label: "Tablet Cocina", role: "kitchen", online: true, battery: 92, charging: true, lastSeen: "Ahora", revoked: false },
-  { id: "dev_3", label: "Móvil Terraza", role: "waiter", online: true, battery: 19, charging: false, lastSeen: "Hace 2m", revoked: false },
-];
-
 const STATUS_META = {
   free: { label: "Libre", bg: "bg-emerald-50 border-emerald-300 text-emerald-900 dark:bg-emerald-950/40 dark:border-emerald-700 dark:text-emerald-200" },
   occupied: { label: "Ocupada", bg: "bg-amber-50 border-amber-300 text-amber-900 dark:bg-amber-950/40 dark:border-amber-700 dark:text-amber-200" },
   bill_requested: { label: "Cuenta", bg: "bg-indigo-50 border-indigo-400 text-indigo-900 dark:bg-indigo-950/50 dark:border-indigo-700 dark:text-indigo-200" },
   cleaning: { label: "Limpieza", bg: "bg-rose-50 border-rose-300 text-rose-900 dark:bg-rose-950/40 dark:border-rose-700 dark:text-rose-200" },
-};
-
-const fmtEur = (cents) => `${((cents || 0) / 100).toFixed(2).replace(".", ",")} €`;
-
-const parseEurToCents = (raw) => {
-  const parsed = Number(String(raw ?? "").replace(",", ".").trim());
-  if (!Number.isFinite(parsed) || parsed < 0) return 0;
-  return Math.round(parsed * 100);
 };
 
 function SimpleQrSvg({ value, size = 124 }) {
@@ -254,10 +157,11 @@ const ElapsedBadge = memo(({ sentAt, warnMinutes }) => {
   }, [sentAt]);
   if (!sentAt) return null;
   const mins = Math.max(0, Math.floor((Date.now() - new Date(sentAt).getTime()) / 60000));
+  const severity = kdsSeverity(sentAt, warnMinutes);
   const cls =
-    mins >= warnMinutes + 7
+    severity === "critical"
       ? "bg-rose-600 text-white"
-      : mins >= warnMinutes
+      : severity === "delayed"
         ? "bg-amber-500 text-slate-950"
         : "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300";
   return (
@@ -271,7 +175,7 @@ const SeatRing = memo(({ seats, shape, visible }) => {
   if (!visible || !seats || seats <= 0 || isStructuralShape(shape)) return null;
   const count = Math.min(20, Math.max(0, seats));
 
-  if (shape === "round") {
+  if (shape === "circle") {
     return (
       <div className="pointer-events-none absolute inset-0">
         {Array.from({ length: count }).map((_, i) => {
@@ -337,6 +241,8 @@ const SeatRing = memo(({ seats, shape, visible }) => {
 });
 
 export default function App() {
+  const repo = useRepository();
+
   // Tema oscuro/claro persistido
   const [darkMode, setDarkMode] = useState(() => {
     try {
@@ -352,17 +258,29 @@ export default function App() {
     } catch {}
   }, [darkMode]);
 
+  // ── Datos del repositorio (se recargan solos al cambiar) ──────────────────
+  const { data: restaurant } = useRepoQuery(["restaurant"], (r) => r.getRestaurant(), null);
+  const { data: zones } = useRepoQuery(["floor"], (r) => r.listZones(), []);
+  const { data: repoTables } = useRepoQuery(["floor"], (r) => r.listFloorElements(), []);
+  const { data: tableGroupsRaw } = useRepoQuery(["groups"], (r) => r.listTableGroups(), []);
+  const { data: menuItems } = useRepoQuery([], (r) => r.listMenuItems(), []);
+  const { data: openTickets } = useRepoQuery(["tickets"], (r) => r.listOpenTickets(), []);
+  const { data: payments } = useRepoQuery(["payments", "shift"], (r) => r.listShiftPayments(), []);
+  const { data: staff } = useRepoQuery(["staff"], (r) => r.listStaff(), []);
+  const { data: devices } = useRepoQuery(["devices"], (r) => r.listDevices(), []);
+
+  const hasKitchenDisplay = restaurant?.hasKitchenDisplay ?? true;
+  const alertMinutes = restaurant?.alertMinutes ?? 12;
+
   // Sesión y roles
-  const [barName, setBarName] = useState("Bar La Esquina");
+  const [barNameInput, setBarNameInput] = useState(null); // null = usar el nombre guardado
+  const barName = barNameInput ?? restaurant?.name ?? "";
   const [accessRole, setAccessRole] = useState(null); // null | 'waiter' | 'kitchen' | 'manager'
   const [pinLocked, setPinLocked] = useState(false);
   const [pinInput, setPinInput] = useState("");
-  const [activeStaff, setActiveStaff] = useState(INITIAL_STAFF[0]);
+  const [activeStaff, setActiveStaff] = useState(null);
   const [isPaused, setIsPaused] = useState(false);
   const [view, setView] = useState("floor"); // 'floor' | 'kds' | 'cash' | 'team'
-  const [dataSource, setDataSource] = useState("demo"); // 'demo' | 'supabase'
-  const [simulateOffline, setSimulateOffline] = useState(false);
-  const [pendingOps, setPendingOps] = useState([]);
   const [toast, setToast] = useState(null);
 
   const showToast = useCallback((msg) => {
@@ -370,55 +288,70 @@ export default function App() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2600);
   }, []);
 
-  const enqueueOp = useCallback((type, payload) => {
-    setPendingOps((prev) => [...prev, { id: Date.now(), type, payload }]);
-  }, []);
+  /** Ejecuta una acción del repositorio mostrando el error en un toast si falla. */
+  const runAction = useCallback(
+    async (action, successMsg) => {
+      try {
+        const result = await action();
+        if (successMsg) showToast(typeof successMsg === "function" ? successMsg(result) : successMsg);
+        return result;
+      } catch (err) {
+        showToast(repoErrorMessage(err));
+        return undefined;
+      }
+    },
+    [showToast]
+  );
 
   // Plano y zonas
-  const [zoneId, setZoneId] = useState("salon");
+  const [zoneIdState, setZoneId] = useState(null);
+  const zoneId = zoneIdState ?? zones[0]?.id ?? null;
   const [floorMode, setFloorMode] = useState("service"); // 'service' | 'edit'
-  const [tables, setTables] = useState(INITIAL_TABLES);
-  const [savedTablesSnapshot, setSavedTablesSnapshot] = useState(INITIAL_TABLES);
+  // Borrador local del plano mientras se edita (null en modo servicio).
+  const [floorDraft, setFloorDraft] = useState(null);
+  const tables = floorDraft ?? repoTables;
   const [tableHistory, setTableHistory] = useState([]);
   const [selectedEditId, setSelectedEditId] = useState(null);
   const [showSeats, setShowSeats] = useState(true);
   const [snapToGrid, setSnapToGrid] = useState(true);
-  const [deleteConfirmTableId, setDeleteConfirmTableId] = useState(null);
-  const [hasUnsavedFloor, setHasUnsavedFloor] = useState(false);
+  const [deleteBlockedId, setDeleteBlockedId] = useState(null);
+  const [floorDirty, setFloorDirty] = useState(false);
+  const hasUnsavedFloor = floorDraft !== null && floorDirty;
   const [activeTableId, setActiveTableId] = useState(null);
   const [groupSelectIds, setGroupSelectIds] = useState([]);
-  const [tableGroups, setTableGroups] = useState([]);
+
+  const tableGroups = useMemo(
+    () =>
+      tableGroupsRaw.map((g) => ({
+        ...g,
+        label: g.memberIds.map((id) => repoTables.find((t) => t.id === id)?.label ?? "?").join("+"),
+      })),
+    [tableGroupsRaw, repoTables]
+  );
 
   // Comandas y cobro
+  const tickets = useMemo(() => Object.fromEntries(openTickets.map((t) => [t.tableId, t])), [openTickets]);
   const [category, setCategory] = useState("drinks");
-  const [tickets, setTickets] = useState(createInitialTickets);
-  const [confirmingLineId, setConfirmingLineId] = useState(null);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [payMethod, setPayMethod] = useState("card"); // 'card' | 'cash' | 'mixed'
   const [tipEurInput, setTipEurInput] = useState("0.00");
   const [cardEurInput, setCardEurInput] = useState("0.00");
   const [cashReceivedEur, setCashReceivedEur] = useState("0.00");
-  const [payments, setPayments] = useState(createInitialPayments);
   const [tipSplitMode, setTipSplitMode] = useState("hours");
   const [closeShiftConfirm, setCloseShiftConfirm] = useState(false);
-  const [closedShifts, setClosedShifts] = useState([]);
 
   // KDS / Comandas
   const [kdsStation, setKdsStation] = useState("all");
   const [kdsOnlyDelayed, setKdsOnlyDelayed] = useState(false);
-  const [kdsWarnMin, setKdsWarnMin] = useState(12);
   const [kdsHideReady, setKdsHideReady] = useState(false);
   const [kdsSound, setKdsSound] = useState(true);
   const [kdsLayout, setKdsLayout] = useState("auto"); // 'auto' | 'compact' | 'grid'
   const [expandedKdsIds, setExpandedKdsIds] = useState({});
-  const [hasKitchenDisplay, setHasKitchenDisplay] = useState(true);
 
-  // Equipo y dispositivos
-  const [staff] = useState(INITIAL_STAFF);
-  const [devices, setDevices] = useState(INITIAL_DEVICES);
-  const [qrLinks, setQrLinks] = useState([
-    { id: "qr_1", label: "Demo Sala", role: "waiter", code: "TF-DEMO-2026", revoked: false },
-  ]);
+  // Dispositivos: último enlace de vinculación generado (el token solo existe al crearlo)
+  const [latestLink, setLatestLink] = useState(null);
+  const linkUrl = latestLink?.url ?? "https://turnofacil.es/vincular?token=TF-DEMO-2026";
+  const linkToken = latestLink?.token ?? "TF-DEMO-2026";
 
   const activeTable = useMemo(
     () => tables.find((t) => t.id === activeTableId) || null,
@@ -435,248 +368,246 @@ export default function App() {
     [activeTable, tickets]
   );
 
-  const activeSubtotal = useMemo(
-    () => activeLines.reduce((acc, l) => acc + l.priceCents * l.qty, 0),
-    [activeLines]
-  );
+  const activeSubtotal = useMemo(() => linesSubtotal(activeLines), [activeLines]);
 
   const draftCount = useMemo(
     () => activeLines.filter((l) => l.status === "draft").reduce((acc, l) => acc + l.qty, 0),
     [activeLines]
   );
 
-  const cashSummary = useMemo(() => {
-    const cashCents = payments.reduce((a, p) => a + (p.cashCents || 0), 0);
-    const cardCents = payments.reduce((a, p) => a + (p.cardCents || 0), 0);
-    const tipsCents = payments.reduce((a, p) => a + (p.tipCents || 0), 0);
-    return { cashCents, cardCents, tipsCents, closedTables: payments.length };
-  }, [payments]);
+  const cashSummary = useMemo(() => summarizePayments(payments), [payments]);
 
   const tipCentsPreview = useMemo(() => parseEurToCents(tipEurInput), [tipEurInput]);
-  const totalPreview = activeSubtotal + tipCentsPreview;
-  const cardCentsPreview = parseEurToCents(cardEurInput);
-  const cashGivenCentsPreview = parseEurToCents(cashReceivedEur);
-
-  const { remainingCents, changeCents, isPaymentSettled } = useMemo(() => {
-    if (payMethod === "card") {
-      return { remainingCents: 0, changeCents: 0, isPaymentSettled: totalPreview > 0 };
-    }
-    if (payMethod === "cash") {
-      const rem = Math.max(0, totalPreview - cashGivenCentsPreview);
-      const chg = Math.max(0, cashGivenCentsPreview - totalPreview);
-      return { remainingCents: rem, changeCents: chg, isPaymentSettled: rem === 0 && totalPreview > 0 };
-    }
-    const paid = cardCentsPreview + cashGivenCentsPreview;
-    const rem = Math.max(0, totalPreview - paid);
-    const chg = Math.max(0, paid - totalPreview);
-    return { remainingCents: rem, changeCents: chg, isPaymentSettled: rem === 0 && totalPreview > 0 };
-  }, [payMethod, totalPreview, cardCentsPreview, cashGivenCentsPreview]);
+  const settlement = useMemo(
+    () =>
+      computeSettlement({
+        method: payMethod,
+        subtotalCents: activeSubtotal,
+        tipCents: tipCentsPreview,
+        cardCents: parseEurToCents(cardEurInput),
+        cashGivenCents: parseEurToCents(cashReceivedEur),
+      }),
+    [payMethod, activeSubtotal, tipCentsPreview, cardEurInput, cashReceivedEur]
+  );
+  const { totalCents: totalPreview, remainingCents, changeCents, settled: isPaymentSettled } = settlement;
 
   const enterRole = useCallback(
-    (role) => {
-      const member = staff.find((s) => s.role === role) || staff[0];
+    async (role) => {
+      const members = await repo.listStaff();
+      const member = members.find((s) => s.role === role) || members[0] || null;
       setAccessRole(role);
       setActiveStaff(member);
       setPinLocked(false);
       setPinInput("");
       setFloorMode("service");
+      setFloorDraft(null);
       setSelectedEditId(null);
       setView(role === "kitchen" ? "kds" : "floor");
-      showToast(`Entrada fichada · ${member.fullName}`);
+      if (member) showToast(`Entrada fichada · ${member.fullName}`);
     },
-    [staff, showToast]
+    [repo, showToast]
   );
 
   const handlePinVerify = useCallback(
-    (pin) => {
-      const member = staff.find((s) => s.pin === pin);
+    async (pin) => {
+      const member = await runAction(() => repo.verifyPin(pin));
       if (!member) {
         showToast("PIN no válido");
         return;
       }
       setActiveStaff(member);
-      setAccessRole(member.role);
+      setAccessRole(member.role === "owner" ? "manager" : member.role);
       setPinLocked(false);
       setPinInput("");
       showToast(`Turno activo · ${member.fullName}`);
     },
-    [staff, showToast]
+    [repo, runAction, showToast]
   );
 
-  const setTableStatus = useCallback((tableId, status) => {
-    setTables((prev) => prev.map((t) => (t.id === tableId ? { ...t, status } : t)));
-  }, []);
+  const commitBarName = useCallback(() => {
+    if (barNameInput === null) return;
+    const name = barNameInput.trim();
+    if (name && name !== restaurant?.name) void runAction(() => repo.updateSettings({ name }));
+    setBarNameInput(null);
+  }, [barNameInput, restaurant, repo, runAction]);
 
-  const addMenuItemToTable = useCallback((tableId, item) => {
-    setTickets((prev) => {
-      const cur = prev[tableId] || { lastSentAt: null, lines: [] };
-      const existing = cur.lines.find((l) => l.name === item.name && l.status === "draft");
-      const lines = existing
-        ? cur.lines.map((l) => (l.id === existing.id ? { ...l, qty: l.qty + 1 } : l))
-        : [
-            ...cur.lines,
-            {
-              id: `ln_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              name: item.name,
-              priceCents: item.priceCents,
-              qty: 1,
-              station: item.station,
-              status: "draft",
-              readyAt: null,
-            },
-          ];
-      return { ...prev, [tableId]: { ...cur, lines } };
-    });
-    setTables((prev) => prev.map((t) => (t.id === tableId && t.status === "free" ? { ...t, status: "occupied" } : t)));
-  }, []);
+  const setTableStatus = useCallback(
+    (tableId, status) => runAction(() => repo.setTableStatus(tableId, status)),
+    [repo, runAction]
+  );
+
+  const addMenuItemToTable = useCallback(
+    (tableId, item) => runAction(() => repo.addLine(tableId, item.id, { staffId: activeStaff?.id })),
+    [repo, runAction, activeStaff]
+  );
+
+  const changeDraftQty = useCallback(
+    (line, delta) => runAction(() => repo.setDraftLineQty(line.id, line.qty + delta)),
+    [repo, runAction]
+  );
 
   const sendDraftToKds = useCallback(
-    (tableId) => {
-      setTickets((prev) => {
-        const cur = prev[tableId];
-        if (!cur) return prev;
-        return {
-          ...prev,
-          [tableId]: {
-            lastSentAt: new Date().toISOString(),
-            lines: cur.lines.map((l) => (l.status === "draft" ? { ...l, status: "sent" } : l)),
-          },
-        };
-      });
-      showToast("Comanda enviada");
-    },
-    [showToast]
+    (tableId) =>
+      runAction(
+        () => repo.sendDraftLines(tableId),
+        hasKitchenDisplay ? "Comanda enviada" : "Comanda anotada (sin pantalla en cocina)"
+      ),
+    [repo, runAction, hasKitchenDisplay]
   );
 
-  const confirmCheckout = useCallback(() => {
-    if (!activeTable || !isPaymentSettled) return;
-    const effectiveCard = payMethod === "card" ? totalPreview : payMethod === "mixed" ? cardCentsPreview : 0;
-    const effectiveCash =
-      payMethod === "cash"
-        ? totalPreview
-        : payMethod === "mixed"
-          ? Math.max(0, totalPreview - effectiveCard)
-          : 0;
+  const openCheckout = useCallback(() => {
+    setPayMethod("card");
+    setTipEurInput("0.00");
+    setCardEurInput((activeSubtotal / 100).toFixed(2));
+    setCashReceivedEur("0.00");
+    setCheckoutOpen(true);
+  }, [activeSubtotal]);
 
-    setPayments((prev) => [
-      {
-        id: `pay_${Date.now()}`,
-        tableLabel: activeTable.label,
+  const confirmCheckout = useCallback(async () => {
+    if (!activeTable || !isPaymentSettled) return;
+    const label = activeTable.label;
+    const payment = await runAction(() =>
+      repo.checkoutTable({
+        tableId: activeTable.id,
         method: payMethod,
-        subtotalCents: activeSubtotal,
         tipCents: tipCentsPreview,
-        cardCents: effectiveCard,
-        cashCents: effectiveCash,
-        totalCents: totalPreview,
-        paidAt: new Date().toISOString(),
-      },
-      ...prev,
-    ]);
-    setTickets((prev) => ({ ...prev, [activeTable.id]: { lastSentAt: null, lines: [] } }));
-    setTableGroups((prev) => prev.filter((g) => !g.memberIds.includes(activeTable.id)));
-    setTables((prev) => prev.map((t) => (t.id === activeTable.id ? { ...t, status: "cleaning" } : t)));
+        cardCents: parseEurToCents(cardEurInput),
+        cashGivenCents: parseEurToCents(cashReceivedEur),
+        staffId: activeStaff?.id,
+      })
+    );
+    if (!payment) return;
     setCheckoutOpen(false);
     setActiveTableId(null);
-    showToast(`Mesa ${activeTable.label} cobrada · Limpieza`);
-  }, [activeTable, isPaymentSettled, payMethod, totalPreview, cardCentsPreview, activeSubtotal, tipCentsPreview, showToast]);
+    showToast(`Mesa ${label} cobrada · Limpieza`);
+  }, [activeTable, isPaymentSettled, repo, runAction, payMethod, tipCentsPreview, cardEurInput, cashReceivedEur, activeStaff, showToast]);
 
-  // Undo del plano
+  // ── Edición del plano (borrador local + deshacer) ─────────────────────────
+  const beginFloorEdit = useCallback(() => {
+    setFloorDraft(repoTables);
+    setTableHistory([]);
+    setFloorDirty(false);
+    setFloorMode("edit");
+  }, [repoTables]);
+
   const pushUndo = useCallback((snapshot) => {
     setTableHistory((prev) => [...prev.slice(-19), snapshot]);
+    setFloorDirty(true);
   }, []);
 
   const handleUndo = useCallback(() => {
-    setTableHistory((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      setTables(last);
-      setHasUnsavedFloor(true);
-      showToast("Cambio deshecho");
-      return prev.slice(0, -1);
-    });
-  }, [showToast]);
+    if (tableHistory.length === 0) return;
+    setFloorDraft(tableHistory[tableHistory.length - 1]);
+    setTableHistory((prev) => prev.slice(0, -1));
+    setFloorDirty(true);
+    showToast("Cambio deshecho");
+  }, [tableHistory, showToast]);
 
   const updateTableElement = useCallback(
     (id, updater, recordUndo = false) => {
-      setTables((prev) => {
-        if (recordUndo) {
-          setTableHistory((h) => [...h.slice(-19), prev]);
-        }
+      setFloorDraft((prev) => {
+        if (!prev) return prev;
+        if (recordUndo) setTableHistory((h) => [...h.slice(-19), prev]);
         return prev.map((t) => {
           if (t.id !== id) return t;
           const patch = typeof updater === "function" ? updater(t) : updater;
-          const next = { ...t, ...patch };
-          next.wPct = clampPct(next.wPct, 5, 65);
-          next.hPct = clampPct(next.hPct, 4, 55);
-          next.xPct = clampPct(next.xPct, 1, Math.max(1, 99 - next.wPct));
-          next.yPct = clampPct(next.yPct, 1, Math.max(1, 99 - next.hPct));
-          next.seats = Math.max(0, Math.min(20, Math.round(Number(next.seats) || 0)));
-          next.rot = ((Number(next.rot) || 0) % 360 + 360) % 360;
-          return next;
+          return normalizeElement({ ...t, ...patch });
         });
       });
-      setHasUnsavedFloor(true);
+      setFloorDirty(true);
     },
     []
   );
 
-  const handleSaveFloorLayout = useCallback(() => {
-    setSavedTablesSnapshot(tables);
-    setHasUnsavedFloor(false);
-    if (dataSource === "supabase" && simulateOffline) {
-      enqueueOp("save_floor_layout", { zoneId, count: tables.length });
-      showToast("Plano guardado en cola offline");
-    } else {
+  /** Guarda el borrador de todas las zonas. Devuelve true si se guardó. */
+  const saveFloorDraft = useCallback(async () => {
+    if (!floorDraft) return true;
+    try {
+      for (const zone of zones) {
+        await repo.saveFloorLayout(zone.id, floorDraft.filter((t) => t.zoneId === zone.id));
+      }
+      const fresh = await repo.listFloorElements();
+      setFloorDraft(fresh);
+      setTableHistory([]);
+      setFloorDirty(false);
       showToast("Plano guardado");
+      return true;
+    } catch (err) {
+      showToast(repoErrorMessage(err));
+      return false;
     }
-  }, [tables, dataSource, simulateOffline, enqueueOp, zoneId, showToast]);
+  }, [floorDraft, zones, repo, showToast]);
+
+  const handleSaveFloorLayout = useCallback(() => void saveFloorDraft(), [saveFloorDraft]);
+
+  const toggleFloorMode = useCallback(async () => {
+    if (floorMode === "service") {
+      beginFloorEdit();
+      return;
+    }
+    // Al salir del editor se guarda automáticamente (nada se pierde con prisas).
+    if (hasUnsavedFloor && !(await saveFloorDraft())) return;
+    setFloorDraft(null);
+    setTableHistory([]);
+    setFloorDirty(false);
+    setSelectedEditId(null);
+    setDeleteBlockedId(null);
+    setFloorMode("service");
+  }, [floorMode, beginFloorEdit, hasUnsavedFloor, saveFloorDraft]);
 
   const handleDeleteElement = useCallback(
     (tableId) => {
       const target = tables.find((t) => t.id === tableId);
       if (!target) return;
-      const openLines = (tickets[tableId]?.lines || []).filter((l) => l.status === "sent" || l.status === "draft");
-      if (openLines.length > 0 && deleteConfirmTableId !== tableId) {
-        setDeleteConfirmTableId(tableId);
+      if ((tickets[tableId]?.lines || []).length > 0) {
+        setDeleteBlockedId(tableId);
         return;
       }
       pushUndo(tables);
-      setTables((prev) => prev.filter((t) => t.id !== tableId));
+      setFloorDraft((prev) => prev && prev.filter((t) => t.id !== tableId));
       setSelectedEditId((cur) => (cur === tableId ? null : cur));
-      setDeleteConfirmTableId(null);
-      setHasUnsavedFloor(true);
-      showToast(`${target.label} eliminado del plano`);
+      setDeleteBlockedId(null);
+      showToast(`${target.label} eliminado del plano (pulsa Guardar)`);
     },
-    [tables, tickets, deleteConfirmTableId, pushUndo, showToast]
+    [tables, tickets, pushUndo, showToast]
   );
 
-  const tipDistribution = useMemo(() => {
-    const total = cashSummary.tipsCents;
-    const weights = staff.map((s) => (tipSplitMode === "equal" ? 1 : s.hoursWorked * s.weight));
-    const sumW = weights.reduce((a, b) => a + b, 0) || 1;
-    let used = 0;
-    return staff.map((s, idx) => {
-      const share = idx === staff.length - 1 ? Math.max(0, total - used) : Math.round((total * weights[idx]) / sumW);
-      used += share;
-      return { ...s, shareCents: share };
-    });
-  }, [staff, cashSummary.tipsCents, tipSplitMode]);
+  // ── Cierre de turno: vista previa del reparto con las horas fichadas ──────
+  const { data: tipPreview } = useRepoQuery(
+    ["payments", "shift", "time_entries", "staff"],
+    (r) => (closeShiftConfirm ? r.previewTipDistribution(tipSplitMode) : Promise.resolve(null)),
+    null,
+    [closeShiftConfirm, tipSplitMode]
+  );
+  const tipDistribution = useMemo(
+    () =>
+      (tipPreview?.allocations ?? []).map((a) => ({
+        id: a.staffId,
+        fullName: staff.find((s) => s.id === a.staffId)?.fullName ?? "—",
+        shareCents: a.shareCents,
+      })),
+    [tipPreview, staff]
+  );
+
+  const confirmCloseShift = useCallback(async () => {
+    const closure = await runAction(() => repo.closeShift(tipSplitMode), "Turno cerrado y reparto guardado");
+    if (closure) setCloseShiftConfirm(false);
+  }, [repo, runAction, tipSplitMode]);
 
   // Unión de mesas
-  const handleCreateGroup = () => {
+  const handleCreateGroup = async () => {
     if (groupSelectIds.length < 2) return;
-    const selected = tables.filter((t) => groupSelectIds.includes(t.id));
-    const label = selected.map((t) => t.label).join("+");
-    setTableGroups((prev) => [...prev, { id: `grp_${Date.now()}`, label, memberIds: groupSelectIds }]);
-    setGroupSelectIds([]);
-    showToast(`Mesas unidas: ${label}`);
+    const label = groupSelectIds.map((id) => tables.find((t) => t.id === id)?.label).join("+");
+    const group = await runAction(() => repo.createTableGroup(groupSelectIds), `Mesas unidas: ${label}`);
+    if (group) setGroupSelectIds([]);
   };
 
   // Añadir nueva mesa en modo editar plano
   const handleAddTable = () => {
-    if (floorMode !== "edit" || accessRole !== "manager") return;
+    if (floorMode !== "edit" || accessRole !== "manager" || !floorDraft || !zoneId) return;
     pushUndo(tables);
-    const prefix = zoneId === "terraza" ? "T" : "M";
+    const zoneName = zones.find((z) => z.id === zoneId)?.name ?? "";
+    const prefix = /terraza/i.test(zoneName) ? "T" : "M";
     const zoneTables = tables.filter((t) => t.zoneId === zoneId);
     const usedNums = new Set(
       zoneTables
@@ -686,13 +617,13 @@ export default function App() {
         })
         .filter((n) => n !== null)
     );
-    let nextNum = zoneTables.length + 1;
+    let nextNum = 1;
     while (usedNums.has(nextNum)) nextNum += 1;
 
     const col = zoneTables.length % 4;
     const row = Math.floor(zoneTables.length / 4);
-    const newTable = {
-      id: `${prefix.toLowerCase()}_${Date.now()}`,
+    const newTable = normalizeElement({
+      id: `new_${Date.now()}`,
       zoneId,
       label: `${prefix}${nextNum}`,
       shape: "square",
@@ -702,12 +633,11 @@ export default function App() {
       yPct: Math.min(72, 14 + row * 24),
       wPct: 16,
       hPct: 18,
-      rot: 0,
+      rotationDeg: 0,
       status: "free",
-    };
-    setTables((prev) => [...prev, newTable]);
+    });
+    setFloorDraft((prev) => [...prev, newTable]);
     setSelectedEditId(newTable.id);
-    setHasUnsavedFloor(true);
     showToast(`Mesa ${newTable.label} añadida`);
   };
 
@@ -718,7 +648,7 @@ export default function App() {
     if (floorMode !== "edit" || accessRole !== "manager") return;
     e.stopPropagation();
     setSelectedEditId(table.id);
-    setDeleteConfirmTableId(null);
+    setDeleteBlockedId(null);
     pushUndo(tables);
     const rect = canvasRef.current?.getBoundingClientRect();
     dragRef.current = {
@@ -736,23 +666,13 @@ export default function App() {
     const onMove = (e) => {
       if (!dragRef.current) return;
       const { id, startX, startY, origXPct, origYPct, widthPx, heightPx } = dragRef.current;
-      const dxPct = ((e.clientX - startX) / widthPx) * 100;
-      const dyPct = ((e.clientY - startY) / heightPx) * 100;
-      const rawX = origXPct + dxPct;
-      const rawY = origYPct + dyPct;
-      const nx = snapToGrid ? Math.round(rawX / 2) * 2 : rawX;
-      const ny = snapToGrid ? Math.round(rawY / 2) * 2 : rawY;
-      setTables((prev) =>
-        prev.map((t) => {
-          if (t.id !== id) return t;
-          return {
-            ...t,
-            xPct: clampPct(nx, 1, Math.max(1, 99 - t.wPct)),
-            yPct: clampPct(ny, 1, Math.max(1, 99 - t.hPct)),
-          };
-        })
+      const rawX = origXPct + ((e.clientX - startX) / widthPx) * 100;
+      const rawY = origYPct + ((e.clientY - startY) / heightPx) * 100;
+      const nx = snapToGrid ? snapPct(rawX) : rawX;
+      const ny = snapToGrid ? snapPct(rawY) : rawY;
+      setFloorDraft((prev) =>
+        prev && prev.map((t) => (t.id === id ? normalizeElement({ ...t, xPct: nx, yPct: ny }) : t))
       );
-      setHasUnsavedFloor(true);
     };
     const onUp = () => {
       dragRef.current = null;
@@ -764,42 +684,45 @@ export default function App() {
       window.removeEventListener("pointerup", onUp);
     };
   }, [snapToGrid]);
+
   const handleResetDemo = () => {
-    setTables(INITIAL_TABLES);
-    setSavedTablesSnapshot(INITIAL_TABLES);
-    setHasUnsavedFloor(false);
+    if (typeof repo.reset !== "function") return;
+    repo.reset();
+    setFloorDraft(null);
+    setTableHistory([]);
+    setFloorDirty(false);
+    setFloorMode("service");
     setSelectedEditId(null);
-    setDeleteConfirmTableId(null);
-    setTickets(createInitialTickets());
-    setPayments(createInitialPayments());
-    setTableGroups([]);
-    setPendingOps([]);
+    setDeleteBlockedId(null);
     setActiveTableId(null);
     setCheckoutOpen(false);
-    showToast("Demo restaurada (Bar La Esquina)");
+    setGroupSelectIds([]);
+    setLatestLink(null);
+    showToast(`Demo restaurada (${restaurant?.name ?? "Bar La Esquina"})`);
   };
 
-  const toggleItemReady = (tableId, lineId) => {
+  const toggleItemReady = (line) => {
     if (accessRole === "waiter" && hasKitchenDisplay) return;
-    setTickets((prev) => {
-      const cur = prev[tableId];
-      if (!cur) return prev;
-      return {
-        ...prev,
-        [tableId]: {
-          ...cur,
-          lines: cur.lines.map((l) =>
-            l.id === lineId ? { ...l, readyAt: l.readyAt ? null : new Date().toISOString() } : l
-          ),
-        },
-      };
-    });
+    void runAction(() => (line.status === "ready" ? repo.reopenLine(line.id) : repo.markLineReady(line.id)));
   };
+
+  const toggleKitchenDisplay = () =>
+    runAction(
+      () => repo.updateSettings({ hasKitchenDisplay: !hasKitchenDisplay }),
+      !hasKitchenDisplay ? "Pantalla de cocina activada" : "Modo híbrido sin pantalla en cocina"
+    );
+
+  const createLink = (role) =>
+    runAction(
+      () => repo.createDeviceLink({ role, label: role === "kitchen" ? "Cocina / Barra" : "Sala", ttlMinutes: 24 * 60 }),
+      "Nuevo enlace de vinculación (24 h)"
+    ).then((created) => created && setLatestLink(created));
 
   const exportCsv = () => {
-    const header = "id,mesa,metodo,subtotal_eur,propina_eur,total_eur,fecha\n";
+    const header = "id,mesa,metodo,subtotal_eur,propina_eur,tarjeta_eur,efectivo_eur,total_eur,fecha\n";
+    const eur = (c) => (c / 100).toFixed(2);
     const rows = payments
-      .map((p) => `${p.id},${p.tableLabel},${p.method},${(p.subtotalCents / 100).toFixed(2)},${(p.tipCents / 100).toFixed(2)},${(p.totalCents / 100).toFixed(2)},${p.paidAt}`)
+      .map((p) => [p.id, p.tableLabel, p.method, eur(p.subtotalCents), eur(p.tipCents), eur(p.cardCents), eur(p.cashCents), eur(p.totalCents), p.paidAt].join(","))
       .join("\n");
     const blob = new Blob([header + rows], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -840,7 +763,8 @@ export default function App() {
                   id="demo-bar-name"
                   type="text"
                   value={barName}
-                  onChange={(e) => setBarName(e.target.value)}
+                  onChange={(e) => setBarNameInput(e.target.value)}
+                  onBlur={commitBarName}
                   placeholder="Nombre de tu bar..."
                   className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-center text-sm font-bold text-slate-900 shadow-sm outline-none transition focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
                 />
@@ -967,9 +891,9 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {pendingOps.length > 0 && (
-              <span className="rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-bold text-amber-900">
-                {pendingOps.length} pend.
+            {activeStaff && (
+              <span className="hidden rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-700 md:inline dark:bg-slate-800 dark:text-slate-200">
+                {activeStaff.fullName}
               </span>
             )}
             <button
@@ -996,7 +920,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setAccessRole(null);
-                showToast(`Salida fichada · ${activeStaff.fullName}`);
+                if (activeStaff) showToast(`Salida fichada · ${activeStaff.fullName}`);
               }}
               className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-bold text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
             >
@@ -1029,7 +953,7 @@ export default function App() {
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
-                  {INITIAL_ZONES.map((z) => (
+                  {zones.map((z) => (
                     <button
                       key={z.id}
                       type="button"
@@ -1109,23 +1033,14 @@ export default function App() {
                       )}
                       <button
                         type="button"
-                        onClick={() => {
-                          setFloorMode((m) => {
-                            const next = m === "service" ? "edit" : "service";
-                            if (next === "service") {
-                              setSelectedEditId(null);
-                              setDeleteConfirmTableId(null);
-                            }
-                            return next;
-                          });
-                        }}
+                        onClick={toggleFloorMode}
                         className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
                           floorMode === "edit"
                             ? "bg-amber-500 text-slate-950"
                             : "border border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-900"
                         }`}
                       >
-                        {floorMode === "edit" ? "Editando plano" : "Editar plano"}
+                        {floorMode === "edit" ? (hasUnsavedFloor ? "Guardar y salir" : "Salir del editor") : "Editar plano"}
                       </button>
                     </>
                   )}
@@ -1155,7 +1070,7 @@ export default function App() {
                     const isStructural = isStructuralShape(table.shape);
                     const customStyle = getStyleClasses(table.style);
                     const shapeCls =
-                      table.shape === "round"
+                      table.shape === "circle"
                         ? "rounded-full"
                         : table.shape === "wall"
                           ? "rounded-md"
@@ -1178,7 +1093,7 @@ export default function App() {
                           top: `${table.yPct}%`,
                           width: `${table.wPct}%`,
                           height: `${table.hPct}%`,
-                          transform: `rotate(${table.rot}deg)`,
+                          transform: `rotate(${table.rotationDeg}deg)`,
                         }}
                         className={`absolute flex select-none flex-col items-center justify-center border-2 shadow-sm transition ${shapeCls} ${
                           customStyle || meta.bg
@@ -1187,7 +1102,7 @@ export default function App() {
                         } ${floorMode === "edit" ? "cursor-grab active:cursor-grabbing" : isStructural ? "cursor-default" : "cursor-pointer"}`}
                       >
                         <SeatRing seats={table.seats} shape={table.shape} visible={showSeats} />
-                        <div style={{ transform: `rotate(${-table.rot}deg)` }} className="relative z-10 text-center">
+                        <div style={{ transform: `rotate(${-table.rotationDeg}deg)` }} className="relative z-10 text-center">
                           <div className="text-xs font-black sm:text-sm">{grp ? grp.label : table.label}</div>
                           {!isStructural && (
                             <div className="text-[10px] font-bold opacity-80">
@@ -1344,7 +1259,7 @@ export default function App() {
 
                         <div>
                           <div className="mb-1 flex items-center justify-between font-bold">
-                            <span>Rotación ({selectedEditElement.rot}°)</span>
+                            <span>Rotación ({selectedEditElement.rotationDeg}°)</span>
                             <RotateCw className="h-3.5 w-3.5 text-slate-400" />
                           </div>
                           <input
@@ -1352,8 +1267,8 @@ export default function App() {
                             min="0"
                             max="345"
                             step="15"
-                            value={selectedEditElement.rot}
-                            onChange={(e) => updateTableElement(selectedEditElement.id, { rot: Number(e.target.value) })}
+                            value={selectedEditElement.rotationDeg}
+                            onChange={(e) => updateTableElement(selectedEditElement.id, { rotationDeg: Number(e.target.value) })}
                             className="w-full accent-indigo-600"
                           />
                           <div className="mt-1.5 grid grid-cols-4 gap-1">
@@ -1362,9 +1277,11 @@ export default function App() {
                                 key={val}
                                 type="button"
                                 onClick={() =>
-                                  updateTableElement(selectedEditElement.id, (cur) => ({
-                                    rot: val === 0 || val === 90 ? val : cur.rot + val,
-                                  }))
+                                  updateTableElement(
+                                    selectedEditElement.id,
+                                    (cur) => ({ rotationDeg: val === 0 || val === 90 ? val : cur.rotationDeg + val }),
+                                    true
+                                  )
                                 }
                                 className="rounded-lg border border-slate-200 py-1 font-bold dark:border-slate-700"
                               >
@@ -1398,27 +1315,18 @@ export default function App() {
                         )}
 
                         <div className="pt-1">
-                          {deleteConfirmTableId === selectedEditElement.id ? (
+                          {deleteBlockedId === selectedEditElement.id ? (
                             <div className="space-y-1.5 rounded-xl border border-rose-300 bg-rose-50 p-2.5 dark:border-rose-800 dark:bg-rose-950/50">
                               <p className="text-[11px] font-bold text-rose-800 dark:text-rose-200">
-                                Tiene comanda abierta. ¿Eliminar de todas formas?
+                                Tiene una comanda abierta: cóbrala antes de eliminarla.
                               </p>
-                              <div className="flex gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteElement(selectedEditElement.id)}
-                                  className="flex-1 rounded-lg bg-rose-600 py-1.5 font-bold text-white"
-                                >
-                                  Confirmar
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setDeleteConfirmTableId(null)}
-                                  className="rounded-lg border border-slate-300 px-2.5 py-1.5 font-bold dark:border-slate-700"
-                                >
-                                  Cancelar
-                                </button>
-                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteBlockedId(null)}
+                                className="w-full rounded-lg border border-slate-300 py-1.5 font-bold dark:border-slate-700"
+                              >
+                                Entendido
+                              </button>
                             </div>
                           ) : (
                             <button
@@ -1456,7 +1364,7 @@ export default function App() {
                       )}
                       <button
                         type="button"
-                        onClick={() => updateTableElement(selectedEditElement.id, (c) => ({ rot: c.rot + 15 }))}
+                        onClick={() => updateTableElement(selectedEditElement.id, (c) => ({ rotationDeg: c.rotationDeg + 15 }), true)}
                         className="rounded-lg border border-slate-200 px-2 py-1 text-xs font-bold dark:border-slate-700"
                       >
                         +15°
@@ -1470,6 +1378,11 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+                  {deleteBlockedId === selectedEditElement.id && (
+                    <p className="mt-2 text-[11px] font-bold text-rose-700 dark:text-rose-300">
+                      Tiene una comanda abierta: cóbrala antes de eliminarla.
+                    </p>
+                  )}
                 </div>
               )}
             </div>
@@ -1535,17 +1448,19 @@ export default function App() {
                     : "grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3"
                 }
               >
-                {tables
-                  .filter((t) => (tickets[t.id]?.lines || []).some((l) => l.status === "sent"))
+                {repoTables
+                  .filter((t) => (tickets[t.id]?.lines || []).some((l) => l.status !== "draft"))
                   .map((t) => {
                     const sentAt = tickets[t.id]?.lastSentAt;
                     const items = (tickets[t.id]?.lines || []).filter(
                       (l) =>
-                        l.status === "sent" &&
+                        l.status !== "draft" &&
                         (kdsStation === "all" || l.station === kdsStation) &&
-                        (!kdsHideReady || !l.readyAt)
+                        (!kdsHideReady || l.status !== "ready")
                     );
                     if (items.length === 0) return null;
+                    const pending = items.filter((l) => l.status === "sent");
+                    if (kdsOnlyDelayed && (pending.length === 0 || !sentAt || kdsSeverity(sentAt, alertMinutes) === "on_time")) return null;
                     const isExpanded = Boolean(expandedKdsIds[t.id]);
                     return (
                       <div key={t.id} className="rounded-2xl border-2 border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
@@ -1562,25 +1477,26 @@ export default function App() {
                               </span>
                             )}
                           </button>
-                          <ElapsedBadge sentAt={sentAt} warnMinutes={kdsWarnMin} />
+                          <ElapsedBadge sentAt={sentAt} warnMinutes={alertMinutes} />
                         </div>
                         <div className="space-y-2">
                           {items.map((l) => (
                             <button
                               key={l.id}
                               type="button"
-                              onClick={() => toggleItemReady(t.id, l.id)}
+                              onClick={() => toggleItemReady(l)}
                               className={`flex min-h-[48px] w-full items-center justify-between rounded-xl border-2 px-3 py-2 text-left text-sm transition ${
-                                l.readyAt
+                                l.status === "ready"
                                   ? "border-emerald-400 bg-emerald-50 line-through opacity-75 dark:border-emerald-800 dark:bg-emerald-950/40"
                                   : "border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800/40"
                               }`}
                             >
                               <span className="font-extrabold">
                                 {l.qty}× {l.name}
+                                {l.note && <span className="ml-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">({l.note})</span>}
                               </span>
                               <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] font-black uppercase dark:bg-slate-800">
-                                {l.readyAt ? "Reabrir" : "Lista"}
+                                {l.status === "ready" ? "Reabrir" : "Lista"}
                               </span>
                             </button>
                           ))}
@@ -1630,6 +1546,33 @@ export default function App() {
                   Cerrar turno y repartir propinas
                 </button>
               </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                <div className="border-b border-slate-100 px-4 py-2.5 text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:border-slate-800">
+                  Cobros del turno
+                </div>
+                {payments.length === 0 ? (
+                  <p className="px-4 py-6 text-center text-xs text-slate-500">Aún no hay cobros en este turno.</p>
+                ) : (
+                  <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {payments.map((p) => (
+                      <li key={p.id} className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
+                        <div className="flex items-center gap-2">
+                          {p.method === "cash" ? <Banknote className="h-4 w-4 text-emerald-600" /> : p.method === "card" ? <CreditCard className="h-4 w-4 text-indigo-600" /> : <Wallet className="h-4 w-4 text-amber-600" />}
+                          <span className="font-bold">Mesa {p.tableLabel}</span>
+                          <span className="text-slate-500">
+                            {new Date(p.paidAt).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })}
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          <span className="font-black">{fmtEur(p.totalCents)}</span>
+                          {p.tipCents > 0 && <span className="ml-2 text-emerald-600">+{fmtEur(p.tipCents)} propina</span>}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             </div>
           )}
 
@@ -1645,10 +1588,7 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setHasKitchenDisplay((v) => !v);
-                    showToast(!hasKitchenDisplay ? "Pantalla de cocina activada" : "Modo híbrido sin pantalla en cocina");
-                  }}
+                  onClick={toggleKitchenDisplay}
                   className={`rounded-xl px-3.5 py-2 text-xs font-extrabold ${
                     hasKitchenDisplay
                       ? "bg-emerald-600 text-white"
@@ -1661,42 +1601,84 @@ export default function App() {
 
               <div className="rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
                 <div className="flex flex-col items-center gap-4 sm:flex-row">
-                  <SimpleQrSvg value="https://turnofacil.es/vincular?token=TF-DEMO-2026" />
+                  <SimpleQrSvg value={linkUrl} />
                   <div className="space-y-2 text-center sm:text-left">
                     <h3 className="text-base font-extrabold">QR de vinculación · Camarero / Cocina</h3>
-                    <p className="text-xs text-slate-500">Token activo: <code className="font-mono font-bold">TF-DEMO-2026</code></p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard?.writeText("https://turnofacil.es/vincular?token=TF-DEMO-2026");
-                        showToast("Enlace copiado");
-                      }}
-                      className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-slate-700"
-                    >
-                      <Copy className="h-3.5 w-3.5" /> Copiar enlace
-                    </button>
+                    <p className="text-xs text-slate-500">
+                      Token activo: <code className="font-mono font-bold">{linkToken}</code>
+                      {latestLink && (
+                        <span className="ml-1">
+                          · {latestLink.link.role === "kitchen" ? "Cocina / Barra" : "Sala"} · caduca{" "}
+                          {new Date(latestLink.link.expiresAt).toLocaleString("es-ES", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}
+                        </span>
+                      )}
+                    </p>
+                    <div className="flex flex-wrap justify-center gap-1.5 sm:justify-start">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(linkUrl);
+                          showToast("Enlace copiado");
+                        }}
+                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-slate-700"
+                      >
+                        <Copy className="h-3.5 w-3.5" /> Copiar enlace
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => createLink("waiter")}
+                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-slate-700"
+                      >
+                        <QrCode className="h-3.5 w-3.5" /> Nuevo QR sala
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => createLink("kitchen")}
+                        className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-slate-700"
+                      >
+                        <ChefHat className="h-3.5 w-3.5" /> Nuevo QR cocina
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                {devices.map((d) => (
-                  <div key={d.id} className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-3.5 text-xs dark:border-slate-800 dark:bg-slate-900">
-                    <div className="flex items-center gap-2">
-                      <Smartphone className="h-4 w-4 text-slate-500" />
-                      <div>
-                        <div className="font-bold">{d.label}</div>
-                        <div className="flex items-center gap-1 text-[11px] text-slate-500">
-                          <Wifi className="h-3 w-3 text-emerald-500" /> {d.lastSeen}
+                {devices.map((d) => {
+                  const battery = d.batteryPct ?? 0;
+                  const mins = d.lastSeenAt ? Math.floor((Date.now() - Date.parse(d.lastSeenAt)) / 60000) : null;
+                  const lastSeen = mins === null ? "Sin conexión" : mins < 1 ? "Ahora" : `Hace ${mins}m`;
+                  return (
+                    <div key={d.id} className={`flex items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-3.5 text-xs dark:border-slate-800 dark:bg-slate-900 ${d.revokedAt ? "opacity-50" : ""}`}>
+                      <div className="flex items-center gap-2">
+                        <Smartphone className="h-4 w-4 text-slate-500" />
+                        <div>
+                          <div className="font-bold">{d.label}</div>
+                          <div className="flex items-center gap-1 text-[11px] text-slate-500">
+                            {d.revokedAt ? "Revocado" : <><Wifi className="h-3 w-3 text-emerald-500" /> {lastSeen}</>}
+                          </div>
                         </div>
                       </div>
+                      <div className="flex items-center gap-1.5">
+                        {d.batteryPct !== null && (
+                          <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${battery <= 20 ? "bg-rose-50 text-rose-700" : "bg-emerald-50 text-emerald-700"}`}>
+                            {d.charging ? <BatteryCharging className="h-3.5 w-3.5" /> : battery <= 20 ? <BatteryLow className="h-3.5 w-3.5" /> : battery <= 60 ? <BatteryMedium className="h-3.5 w-3.5" /> : <BatteryFull className="h-3.5 w-3.5" />}
+                            {battery}%
+                          </span>
+                        )}
+                        {!d.revokedAt && (
+                          <button
+                            type="button"
+                            onClick={() => runAction(() => repo.revokeDevice(d.id), `${d.label} revocado`)}
+                            className="rounded-lg border border-rose-200 px-2 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300"
+                          >
+                            Revocar
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold ${d.battery <= 20 ? "bg-rose-50 text-rose-700" : "bg-emerald-50 text-emerald-700"}`}>
-                      {d.charging ? <BatteryCharging className="h-3.5 w-3.5" /> : d.battery <= 20 ? <BatteryLow className="h-3.5 w-3.5" /> : d.battery <= 60 ? <BatteryMedium className="h-3.5 w-3.5" /> : <BatteryFull className="h-3.5 w-3.5" />}
-                      {d.battery}%
-                    </span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1732,7 +1714,7 @@ export default function App() {
               </div>
 
               <div className="mt-3 flex gap-1">
-                {["drinks", "food"].map((c) => (
+                {[["drinks", "Bebidas"], ["tapas", "Tapas"], ["food", "Platos"]].map(([c, label]) => (
                   <button
                     key={c}
                     type="button"
@@ -1741,13 +1723,13 @@ export default function App() {
                       category === c ? "bg-indigo-600 text-white" : "bg-slate-100 dark:bg-slate-800"
                     }`}
                   >
-                    {c === "drinks" ? "Bebidas" : "Comida"}
+                    {label}
                   </button>
                 ))}
               </div>
 
               <div className="mt-2 grid grid-cols-2 gap-1.5">
-                {MENU_ITEMS.filter((m) => m.cat === category).map((item) => (
+                {menuItems.filter((m) => m.category === category).map((item) => (
                   <button
                     key={item.id}
                     type="button"
@@ -1760,7 +1742,43 @@ export default function App() {
                 ))}
               </div>
 
+              <div className="mt-3 min-h-0 flex-1 space-y-1.5 overflow-y-auto">
+                {activeLines.length === 0 ? (
+                  <p className="py-4 text-center text-xs text-slate-500">Sin comanda. Toca un producto para añadirlo.</p>
+                ) : (
+                  activeLines.map((l) => (
+                    <div key={l.id} className="flex min-h-[44px] items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-1.5 text-xs dark:bg-slate-800/60">
+                      <div className="min-w-0">
+                        <div className="truncate font-bold">
+                          {l.qty}× {l.name}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {l.status === "draft" ? "Sin enviar" : l.status === "ready" ? "Lista" : "En preparación"}
+                          {l.note ? ` · ${l.note}` : ""}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {l.status === "draft" && (
+                          <>
+                            <button type="button" onClick={() => changeDraftQty(l, -1)} className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600" aria-label={`Quitar una ${l.name}`}>
+                              <Minus className="h-4 w-4" />
+                            </button>
+                            <button type="button" onClick={() => changeDraftQty(l, 1)} className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600" aria-label={`Añadir una ${l.name}`}>
+                              <Plus className="h-4 w-4" />
+                            </button>
+                          </>
+                        )}
+                        <span className="w-16 text-right font-black">{fmtEur(l.priceCents * l.qty)}</span>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
               <div className="mt-3 space-y-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+                {hasKitchenDisplay && draftCount > 0 && activeSubtotal > 0 && (
+                  <p className="text-[11px] font-bold text-amber-700 dark:text-amber-300">Envía la comanda antes de cobrar.</p>
+                )}
                 <div className="flex items-center justify-between text-sm font-extrabold">
                   <span>Subtotal</span>
                   <span>{fmtEur(activeSubtotal)}</span>
@@ -1777,14 +1795,8 @@ export default function App() {
                   )}
                   <button
                     type="button"
-                    disabled={activeSubtotal <= 0}
-                    onClick={() => {
-                      setPayMethod("card");
-                      setTipEurInput("0.00");
-                      setCardEurInput((activeSubtotal / 100).toFixed(2));
-                      setCashReceivedEur("0.00");
-                      setCheckoutOpen(true);
-                    }}
+                    disabled={activeSubtotal <= 0 || (hasKitchenDisplay && draftCount > 0)}
+                    onClick={openCheckout}
                     className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-40"
                   >
                     Cobrar {fmtEur(activeSubtotal)}
@@ -1949,6 +1961,13 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setTipSplitMode("weight")}
+                  className={`flex-1 rounded-xl py-1.5 text-xs font-bold ${tipSplitMode === "weight" ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800"}`}
+                >
+                  Por peso
+                </button>
+                <button
+                  type="button"
                   onClick={() => setTipSplitMode("equal")}
                   className={`flex-1 rounded-xl py-1.5 text-xs font-bold ${tipSplitMode === "equal" ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800"}`}
                 >
@@ -1965,11 +1984,7 @@ export default function App() {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setClosedShifts((prev) => [{ id: Date.now(), tipsCents: cashSummary.tipsCents }, ...prev]);
-                  setCloseShiftConfirm(false);
-                  showToast("Turno cerrado y reparto guardado");
-                }}
+                onClick={confirmCloseShift}
                 className="mt-4 w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white"
               >
                 Confirmar cierre de turno

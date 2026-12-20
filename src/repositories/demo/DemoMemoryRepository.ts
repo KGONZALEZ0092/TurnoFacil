@@ -255,7 +255,8 @@ export class DemoMemoryRepository implements Repository {
         readyAt: null,
       });
     }
-    if (table.status === "free") {
+    // Pedir en una mesa libre o recién cobrada (por limpiar) la marca como ocupada.
+    if (table.status === "free" || table.status === "cleaning") {
       table.status = "occupied";
       this.emit("floor");
     }
