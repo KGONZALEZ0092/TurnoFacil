@@ -5,7 +5,7 @@ import { kdsSeverity } from "./kds";
 import { formatEur, parseEurToCents } from "./money";
 import { distributeTips } from "./tips";
 import { clockStateOf, workedHoursByStaff } from "./timeTracking";
-import { isWeakPin, normalizeActivationCode, validateOnboardingInput } from "./onboarding";
+import { formatActivationCode, isWeakPin, normalizeActivationCode, validateOnboardingInput } from "./onboarding";
 import type { FloorElement, Payment, TimeEntry } from "./types";
 
 describe("money", () => {
@@ -145,6 +145,9 @@ describe("alta del local", () => {
   it("normaliza el código dictado", () => {
     expect(normalizeActivationCode(" tf alta-0001 ")).toBe("TF-ALTA-0001");
     expect(normalizeActivationCode("alta0001")).toBe("TF-ALTA-0001");
+    expect(normalizeActivationCode("tf-alta-12")).toBe("TF-ALTA-0012");
+    expect(normalizeActivationCode("TF-ALTA-12345")).toBe("TF-ALTA-12345");
+    expect(formatActivationCode(7)).toBe("TF-ALTA-0007");
   });
   it("detecta PIN fáciles", () => {
     expect(["1111", "1234", "4321", "0123"].map(isWeakPin)).toEqual([true, true, true, true]);

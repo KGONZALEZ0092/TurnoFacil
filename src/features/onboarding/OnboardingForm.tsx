@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { KeyRound, Store } from "lucide-react";
 import { validateOnboardingInput, type OnboardingField, type OnboardingInput } from "../../domain/onboarding";
 import type { ActivationResult } from "../../repositories/Onboarding";
@@ -27,6 +27,10 @@ export function OnboardingForm({
     onboarding && "demoActivationCode" in onboarding && typeof onboarding.demoActivationCode === "function"
       ? (onboarding.demoActivationCode as () => string | null)()
       : null;
+  // En la demo el código ya viene puesto: es el que «llegaría por email» al contratar.
+  useEffect(() => {
+    if (demoCode) setForm((f) => (f.activationCode ? f : { ...f, activationCode: demoCode }));
+  }, [demoCode]);
 
   const set = (field: OnboardingField, value: string) => setForm((f) => ({ ...f, [field]: value }));
 
@@ -84,15 +88,18 @@ export function OnboardingForm({
       ) : (
         <>
           {field("activationCode", "Código de activación", {
-            placeholder: "TF-XXXX-XXXX",
+            placeholder: "TF-ALTA-0001",
             autoCapitalize: "characters",
             autoComplete: "off",
             className: "font-mono uppercase",
           })}
-          {demoCode && (
+          {demoCode ? (
             <p className="-mt-2 text-xs text-indigo-700 dark:text-indigo-300">
-              Demo: usa <strong className="font-mono">{demoCode}</strong> (cada código sirve una vez).
+              Demo: el código ya está puesto (<strong className="font-mono">{demoCode}</strong>). Se generan solos al contratar, uno por local y de un
+              solo uso.
             </p>
+          ) : (
+            <p className="-mt-2 text-xs text-slate-500">Te lo enviamos por email al contratar. Solo vale con ese mismo email.</p>
           )}
           {field("restaurantName", "Nombre del local", { placeholder: "Chiringuito Las Olas", autoComplete: "organization" })}
           {field("ownerName", "Tu nombre", { placeholder: "Lucía", autoComplete: "name" })}

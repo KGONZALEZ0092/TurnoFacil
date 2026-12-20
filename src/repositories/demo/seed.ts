@@ -165,7 +165,6 @@ export function createDemoState(now: number = Date.now()): DemoState {
 }
 
 /** Códigos de activación válidos en la demo (cada uno sirve una sola vez por sesión). */
-export const DEMO_ACTIVATION_CODES = ["TF-ALTA-0001", "TF-ALTA-0002", "TF-ALTA-0003"] as const;
 
 /**
  * Local recién dado de alta: zonas base, unas mesas y una carta de ejemplo para editar,

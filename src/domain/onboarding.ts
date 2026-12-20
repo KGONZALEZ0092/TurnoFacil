@@ -17,13 +17,25 @@ export interface OnboardingInput {
 export const ONBOARDING_LIMITS = { nameMin: 2, nameMax: 60 } as const;
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
-const CODE_RE = /^TF-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+/**
+ * Códigos de activación: los genera el sistema con un contador al contratar
+ * (TF-ALTA-0001, TF-ALTA-0002…), nunca se escriben a mano. Como un contador se adivina,
+ * cada código queda ligado al email de quien contrata: solo sirve con ese email.
+ */
+export const ACTIVATION_CODE_PREFIX = "TF-ALTA";
+const CODE_RE = /^TF-ALTA-\d{4,}$/;
 
-/** «tf alta 0001» → «TF-ALTA-0001». Tolera minúsculas, espacios y guiones al dictarlo. */
+/** Número de contador → código («7» → «TF-ALTA-0007»). */
+export function formatActivationCode(n: number): string {
+  if (!Number.isInteger(n) || n < 1) throw new Error("El contador de códigos empieza en 1");
+  return `${ACTIVATION_CODE_PREFIX}-${String(n).padStart(4, "0")}`;
+}
+
+/** «tf alta 1» o «alta-0001» → «TF-ALTA-0001». Tolera minúsculas, espacios, guiones y ceros de menos. */
 export function normalizeActivationCode(code: string): string {
   const raw = code.toUpperCase().replace(/[^A-Z0-9]/g, "");
-  const body = raw.startsWith("TF") ? raw.slice(2) : raw;
-  return body.length === 8 ? `TF-${body.slice(0, 4)}-${body.slice(4)}` : code.trim().toUpperCase();
+  const m = /^(?:TF)?ALTA(\d{1,8})$/.exec(raw);
+  return m && Number(m[1]) > 0 ? formatActivationCode(Number(m[1])) : code.trim().toUpperCase();
 }
 
 /** PIN fácil de adivinar: repetido (1111) o consecutivo (1234, 4321). */
@@ -40,7 +52,7 @@ export type OnboardingField = keyof OnboardingInput;
 export function validateOnboardingInput(input: OnboardingInput): Partial<Record<OnboardingField, string>> {
   const errors: Partial<Record<OnboardingField, string>> = {};
   if (!CODE_RE.test(normalizeActivationCode(input.activationCode))) {
-    errors.activationCode = "El código tiene este formato: TF-XXXX-XXXX";
+    errors.activationCode = "El código tiene este formato: TF-ALTA-0001";
   }
   const name = input.restaurantName.trim();
   if (name.length < ONBOARDING_LIMITS.nameMin || name.length > ONBOARDING_LIMITS.nameMax) {

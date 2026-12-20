@@ -84,7 +84,7 @@ declare
   new_functions text[] := array[
     'tf_role', 'tf_is_member', 'tf_is_manager', 'tf_my_restaurants', 'tf_tables_guard', 'tf_order_items_guard',
     'tf_revoke_devices_of_links', 'tf_bind_device', 'tf_manager_request_json', 'tf_device_json', 'tf_slugify',
-    'activate_restaurant', 'verify_staff_pin', 'lock_device_session', 'set_staff_pin', 'clock_staff',
+    'activate_restaurant', 'issue_activation_code', 'verify_staff_pin', 'lock_device_session', 'set_staff_pin', 'clock_staff',
     'checkout_table', 'close_shift', 'current_shift', 'delete_floor_elements', 'create_temporary_link',
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
     'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat'];
@@ -300,10 +300,14 @@ create table public.email_outbox (
   sent_at timestamptz
 );
 
--- Códigos de activación (uno por local contratado; solo se guarda su hash).
+-- Códigos de activación: los genera issue_activation_code con un contador (TF-ALTA-0001,
+-- TF-ALTA-0002…) al cobrar la suscripción. Como un contador se adivina, cada código queda ligado
+-- al email de quien contrata y solo sirve para dar de alta con ese email. Solo se guarda su hash.
+create sequence public.tf_activation_code_seq;
 create table public.activation_codes (
   id uuid primary key default gen_random_uuid(),
   code_hash text not null unique,
+  issued_to_email text check (issued_to_email is null or issued_to_email = lower(issued_to_email)),
   note text,
   expires_at timestamptz,
   used_at timestamptz,
@@ -668,11 +672,13 @@ begin
   select * into v_code from public.activation_codes
    where code_hash = encode(extensions.digest(upper(btrim(coalesce(p_code, ''))), 'sha256'), 'hex')
    for update;
-  if v_code.id is null or v_code.used_at is not null or (v_code.expires_at is not null and v_code.expires_at <= now()) then
+  if v_code.id is null or v_code.used_at is not null or (v_code.expires_at is not null and v_code.expires_at <= now())
+     or (v_code.issued_to_email is not null and v_code.issued_to_email <> v_email) then
     insert into public.activation_attempts (auth_user_id, success) values (auth.uid(), false);
     return jsonb_build_object('ok', false, 'error',
       case when v_code.used_at is not null then 'Este código ya se ha usado para dar de alta un local.'
-           when v_code.id is not null then 'Este código ha caducado. Escríbenos y te enviamos otro.'
+           when v_code.id is not null and v_code.expires_at <= now() then 'Este código ha caducado. Escríbenos y te enviamos otro.'
+           when v_code.id is not null then 'Este código es para otro email: entra con el email con el que contrataste.'
            else 'Código de activación no válido. Revisa el email de bienvenida o escríbenos.' end);
   end if;
 
@@ -693,6 +699,28 @@ begin
   update public.activation_codes set used_at = now(), used_by = auth.uid(), restaurant_id = v_id where id = v_code.id;
   insert into public.activation_attempts (auth_user_id, success) values (auth.uid(), true);
   return jsonb_build_object('ok', true, 'restaurant_id', v_id, 'owner_staff_id', v_owner);
+end;
+$$;
+
+-- Emite el siguiente código del contador para el email que ha contratado. Solo service_role
+-- (lo llama el cobro de la suscripción). El código en claro solo se devuelve aquí, para enviarlo.
+create function public.issue_activation_code(p_email text, p_note text default null, p_valid_days integer default 60)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_code text;
+begin
+  if coalesce(p_email, '') !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' then
+    raise exception 'Email no válido' using errcode = '22023';
+  end if;
+  v_code := 'TF-ALTA-' || lpad(nextval('public.tf_activation_code_seq')::text, 4, '0');
+  insert into public.activation_codes (code_hash, issued_to_email, note, expires_at)
+  values (encode(extensions.digest(v_code, 'sha256'), 'hex'), lower(btrim(p_email)), p_note,
+          case when p_valid_days is null then null else now() + make_interval(days => p_valid_days) end);
+  return v_code;
 end;
 $$;
 
@@ -1380,10 +1408,10 @@ $$;
 do $grants$
 declare
   f record;
-  internal text[] := array['tf_revoke_devices_of_links', 'tf_bind_device', 'tf_device_json',
+  internal text[] := array['issue_activation_code', 'tf_revoke_devices_of_links', 'tf_bind_device', 'tf_device_json',
                            'tf_manager_request_json', 'tf_tables_guard', 'tf_order_items_guard', 'tf_slugify'];
   client text[] := array['tf_role', 'tf_is_member', 'tf_is_manager', 'tf_my_restaurants',
-    'activate_restaurant', 'verify_staff_pin', 'lock_device_session', 'set_staff_pin', 'clock_staff',
+    'activate_restaurant', 'issue_activation_code', 'verify_staff_pin', 'lock_device_session', 'set_staff_pin', 'clock_staff',
     'current_shift', 'checkout_table', 'close_shift', 'delete_floor_elements', 'create_temporary_link',
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
     'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat'];
@@ -1391,7 +1419,10 @@ begin
   for f in select p.oid::regprocedure as sig, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
             where n.nspname = 'public' and p.proname = any (internal || client) loop
     execute format('revoke execute on function %s from public, anon', f.sig);
-    if f.proname = any (client) then
+    if f.proname = 'issue_activation_code' then
+      execute format('revoke execute on function %s from authenticated', f.sig);
+      execute format('grant execute on function %s to service_role', f.sig);
+    elsif f.proname = any (client) then
       execute format('grant execute on function %s to authenticated', f.sig);
     else
       execute format('revoke execute on function %s from authenticated', f.sig);

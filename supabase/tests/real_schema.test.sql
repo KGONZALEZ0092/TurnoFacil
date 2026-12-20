@@ -33,22 +33,29 @@ begin
 end $$;
 
 -- Códigos de activación (los genera la service_role al cobrar la suscripción).
-insert into public.activation_codes (code_hash, expires_at) values
-  (encode(extensions.digest('TF-AAAA-0001', 'sha256'), 'hex'), null),
-  (encode(extensions.digest('TF-BBBB-0002', 'sha256'), 'hex'), null),
-  (encode(extensions.digest('TF-CCCC-0003', 'sha256'), 'hex'), now() - interval '1 day');
+-- Los emite el cobro de la suscripción (service_role) con el contador, ligados al email del cliente.
+set role service_role;
+select set_config('tf.code1', public.issue_activation_code('Diego@BarLaEsquina.es', 'Alta Bar La Esquina'), false);
+select set_config('tf.code2', public.issue_activation_code('b@chiringuito.es'), false);
+select set_config('tf.code3', public.issue_activation_code('diego@barlaesquina.es', null, 1), false);
+reset role;
+update public.activation_codes set expires_at = now() - interval '1 day' where code_hash = encode(extensions.digest(current_setting('tf.code3'), 'sha256'), 'hex');
+select pg_temp.check(current_setting('tf.code1') = 'TF-ALTA-0001' and current_setting('tf.code2') = 'TF-ALTA-0002', 'los códigos salen del contador: TF-ALTA-0001, TF-ALTA-0002…');
 
 set role authenticated;
 
 -- ── Alta con código de activación ───────────────────────────────────────────
 select pg_temp.expect_error($$ select * from public.activation_codes $$, '%permission denied%');
+select pg_temp.expect_error($$ select public.issue_activation_code('yo@pirata.es') $$, '%permission denied%');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000b","email":"b@chiringuito.es"}', false);
+select pg_temp.check((select public.activate_restaurant(current_setting('tf.code1'), 'Bar Robado', 'Bea', '8271') ->> 'error') like '%otro email%', 'un código adivinado no sirve con otro email');
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
-select pg_temp.expect_error($$ select public.activate_restaurant('TF-AAAA-0001', 'Pirata', 'Yo', '9182') $$, '%Entra con tu email%');
+select pg_temp.expect_error($$ select public.activate_restaurant(current_setting('tf.code1'), 'Pirata', 'Yo', '9182') $$, '%Entra con tu email%');
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a","email":"Diego@BarLaEsquina.es"}', false);
 select pg_temp.check((select public.activate_restaurant('TF-XXXX-9999', 'Bar La Esquina', 'Ana', '9182') ->> 'error') like '%no válido%', 'un código inventado no da de alta');
-select pg_temp.check((select public.activate_restaurant('TF-CCCC-0003', 'Bar La Esquina', 'Ana', '9182') ->> 'error') like '%caducado%', 'un código caducado no da de alta');
-select pg_temp.expect_error($$ select public.activate_restaurant('TF-AAAA-0001', 'Bar La Esquina', 'Ana', '1234') $$, '%demasiado fácil%');
-select set_config('tf.act', public.activate_restaurant('TF-AAAA-0001', 'Bar La Esquina', 'Ana', '9182')::text, false);
+select pg_temp.check((select public.activate_restaurant(current_setting('tf.code3'), 'Bar La Esquina', 'Ana', '9182') ->> 'error') like '%caducado%', 'un código caducado no da de alta');
+select pg_temp.expect_error($$ select public.activate_restaurant(current_setting('tf.code1'), 'Bar La Esquina', 'Ana', '1234') $$, '%demasiado fácil%');
+select set_config('tf.act', public.activate_restaurant(current_setting('tf.code1'), 'Bar La Esquina', 'Ana', '9182')::text, false);
 select pg_temp.check((current_setting('tf.act')::jsonb ->> 'ok')::boolean, 'el código válido da de alta el local');
 select set_config('tf.rid', current_setting('tf.act')::jsonb ->> 'restaurant_id', false);
 select pg_temp.check((select count(*) = 2 from public.zones where restaurant_id = current_setting('tf.rid')::uuid), 'el alta crea las zonas base');
@@ -58,7 +65,7 @@ select pg_temp.check((select full_name from public.verify_staff_pin(current_sett
 reset role;
 select pg_temp.check((select owner_email from public.restaurants where id = current_setting('tf.rid')::uuid) = 'diego@barlaesquina.es', 'el email de la cuenta queda como email del dueño');
 set role authenticated;
-select pg_temp.check((select public.activate_restaurant('TF-AAAA-0001', 'Otro bar', 'Ana', '9182') ->> 'error') like '%ya se ha usado%', 'el código es de un solo uso');
+select pg_temp.check((select public.activate_restaurant(current_setting('tf.code1'), 'Otro bar', 'Ana', '9182') ->> 'error') like '%ya se ha usado%', 'el código es de un solo uso');
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
 select set_config('tf.zone', (select id::text from public.zones where restaurant_id = current_setting('tf.rid')::uuid and sort_order = 0), false);
 
@@ -89,7 +96,7 @@ select pg_temp.expect_error($$ select public.tf_revoke_devices_of_links('{}') $$
 
 -- ── Gerente B no ve nada del local A ────────────────────────────────────────
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000b","email":"b@chiringuito.es"}', false);
-select public.activate_restaurant('TF-BBBB-0002', 'Chiringuito B', 'Bea', '8271');
+select public.activate_restaurant(current_setting('tf.code2'), 'Chiringuito B', 'Bea', '8271');
 select pg_temp.check((select count(*) = 1 from public.restaurants), 'B solo ve su propio local');
 select pg_temp.check((select count(*) = 0 from public.tables), 'B no ve el plano de A');
 select pg_temp.check((select count(*) = 0 from public.staff_members where restaurant_id = current_setting('tf.rid')::uuid), 'B no ve el equipo de A');

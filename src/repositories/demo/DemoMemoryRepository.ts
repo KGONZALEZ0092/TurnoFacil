@@ -50,8 +50,8 @@ import {
   type Repository,
   type StaffInput,
 } from "../Repository";
-import { createDemoState, createNewRestaurantState, DEMO_ACTIVATION_CODES, type DemoEmail, type DemoState } from "./seed";
-import { normalizeActivationCode, validateOnboardingInput, type OnboardingInput } from "../../domain/onboarding";
+import { createDemoState, createNewRestaurantState, type DemoEmail, type DemoState } from "./seed";
+import { formatActivationCode, normalizeActivationCode, validateOnboardingInput, type OnboardingInput } from "../../domain/onboarding";
 import type { ActivationResult, OnboardingService } from "../Onboarding";
 
 const PRINTED_LABEL: Record<DeviceRole, string> = { waiter: "QR Sala", kitchen: "QR Cocina / Barra", manager: "QR Gerente" };
@@ -96,12 +96,27 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
 
   /** Códigos de activación de un solo uso ya gastados en esta sesión (sobreviven a «Resetear demo»). */
   private readonly usedActivationCodes = new Set<string>();
+  /** Contador de códigos emitidos (en producción: secuencia de la base de datos al cobrar). */
+  private issuedActivationCodes = 0;
   /** Cobros ya registrados por identificador de operación (reintentos de la cola offline). */
   private readonly checkoutsByOp = new Map<string, Payment>();
 
-  /** Solo demo: siguiente código de activación sin usar, para enseñar el alta. */
-  demoActivationCode(): string | null {
-    return DEMO_ACTIVATION_CODES.find((c) => !this.usedActivationCodes.has(c)) ?? null;
+  /**
+   * Emite el siguiente código del contador (TF-ALTA-0001, 0002…), como hará el sistema al
+   * cobrar la suscripción. En la demo no se liga a un email.
+   */
+  issueActivationCode(): string {
+    this.issuedActivationCodes += 1;
+    return formatActivationCode(this.issuedActivationCodes);
+  }
+
+  /** Solo demo: el código emitido que aún no se ha usado (o uno nuevo), para enseñar el alta. */
+  demoActivationCode(): string {
+    for (let n = 1; n <= this.issuedActivationCodes; n++) {
+      const code = formatActivationCode(n);
+      if (!this.usedActivationCodes.has(code)) return code;
+    }
+    return this.issueActivationCode();
   }
 
   /**
@@ -113,7 +128,8 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
     const first = Object.values(errors)[0];
     if (first) throw new RepositoryError("invalid", first);
     const code = normalizeActivationCode(input.activationCode);
-    if (!(DEMO_ACTIVATION_CODES as readonly string[]).includes(code)) {
+    const n = Number(code.slice(code.lastIndexOf("-") + 1));
+    if (!(n >= 1 && n <= this.issuedActivationCodes)) {
       throw new RepositoryError("forbidden", "Código de activación no válido. Revisa el email de bienvenida o escríbenos.");
     }
     if (this.usedActivationCodes.has(code)) {

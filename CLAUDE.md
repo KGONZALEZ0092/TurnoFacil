@@ -52,9 +52,10 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
   - En demo el email del dueño se muestra en un «Buzón del dueño» (`DemoMemoryRepository.demoOutbox()`). En producción los correos se encolan en `email_outbox`: **falta la Edge Function que los envíe**.
   - Pendiente: «Soy Gerente» sin dispositivo debe pasar a login con email en producción.
 - **Alta de local** (`src/features/onboarding/`, `src/domain/onboarding.ts`, `src/repositories/Onboarding.ts`): va aparte de `Repository` porque el local aún no existe (`useOnboarding()`).
-  - Código de activación de un solo uso (`TF-XXXX-XXXX`), nombre del local, nombre y **email obligatorio** del dueño, PIN de gerente (se rechazan 1111/1234…).
+  - Código de activación de un solo uso **generado por contador** (`TF-ALTA-0001`, `0002`…, `formatActivationCode`); en Supabase lo emite `issue_activation_code(email)` (solo service_role) y queda **ligado al email** de quien contrata (un contador se adivina). En demo `issueActivationCode()` y el formulario lo trae puesto.
+  - Además: nombre del local, nombre y **email obligatorio** del dueño, PIN de gerente (se rechazan 1111/1234…).
   - Crea zonas base, una carta y mesas de ejemplo, el dueño en Equipo y los 3 QR impresos; luego bienvenida con guía rápida.
-  - Demo: `DemoMemoryRepository.activateRestaurant` sustituye la demo por el local nuevo (códigos `TF-ALTA-0001..3`); «Demo guiada» vuelve a Bar La Esquina.
+  - Demo: `DemoMemoryRepository.activateRestaurant` sustituye la demo por el local nuevo (códigos del contador de la demo); «Demo guiada» vuelve a Bar La Esquina.
   - Supabase: `SupabaseOnboarding` exige sesión con email (enlace mágico) y llama a `activate_restaurant` (tabla `activation_codes` con hash; 10 fallos/hora). Sustituye a `create_restaurant`. Falta generar los códigos al cobrar la suscripción.
 - `src/features/devices/QrSheet.tsx`: hoja A4 imprimible con los 3 QR (Gerente en zona recortable). Desde la bienvenida y desde Equipo. `@page` A4 en `index.css`.
 - **Cola offline** (`src/repositories/offline/OfflineRepository.ts`, `withOfflineQueue(repo, { storage })`): envuelve cualquier `Repository`.

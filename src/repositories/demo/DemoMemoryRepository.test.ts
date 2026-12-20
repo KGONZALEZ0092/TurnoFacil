@@ -332,6 +332,7 @@ describe("DemoMemoryRepository · alta con código de activación", () => {
   let repo: DemoMemoryRepository;
   beforeEach(() => {
     repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => NOW });
+    expect(repo.demoActivationCode()).toBe("TF-ALTA-0001");
   });
   const input = (over: Partial<Parameters<DemoMemoryRepository["activateRestaurant"]>[0]> = {}) => ({
     activationCode: "tf alta 0001",
@@ -363,10 +364,13 @@ describe("DemoMemoryRepository · alta con código de activación", () => {
     repo.reset();
     await expect(repo.activateRestaurant(input())).rejects.toMatchObject({ code: "conflict" });
     expect(repo.demoActivationCode()).toBe("TF-ALTA-0002");
+    expect(repo.issueActivationCode()).toBe("TF-ALTA-0003");
   });
 
   it("rechaza códigos inventados y datos incompletos sin tocar la demo", async () => {
-    await expect(repo.activateRestaurant(input({ activationCode: "TF-XXXX-0001" }))).rejects.toMatchObject({ code: "forbidden" });
+    await expect(repo.activateRestaurant(input({ activationCode: "TF-XXXX-0001" }))).rejects.toMatchObject({ code: "invalid" });
+    // Un código del contador que todavía no se ha emitido no sirve.
+    await expect(repo.activateRestaurant(input({ activationCode: "TF-ALTA-0002" }))).rejects.toMatchObject({ code: "forbidden" });
     await expect(repo.activateRestaurant(input({ ownerEmail: "sin-arroba" }))).rejects.toMatchObject({ code: "invalid" });
     await expect(repo.activateRestaurant(input({ managerPin: "1234" }))).rejects.toMatchObject({ message: expect.stringMatching(/fácil/) });
     expect((await repo.getRestaurant()).name).toBe("Bar La Esquina");
