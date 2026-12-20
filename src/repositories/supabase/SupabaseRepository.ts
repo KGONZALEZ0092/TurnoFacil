@@ -10,6 +10,7 @@ import { addDays, parseLocalDate, slotTimes, validateRotaShiftInput, type LocalD
 import type {
   BoundDevice,
   CashSummary,
+  ClosedOrder,
   ClockAction,
   CreatedDeviceLink,
   DeviceLink,
@@ -485,6 +486,39 @@ export class SupabaseRepository implements Repository {
         .returns<PaymentRow[]>(),
     );
     return rows.map(toPayment);
+  }
+
+  async listClosedOrders(range: { from: IsoDateTime; to: IsoDateTime }): Promise<ClosedOrder[]> {
+    const payments = (
+      await this.run(
+        this.db
+          .from("tf_checkouts")
+          .select("*")
+          .eq("restaurant_id", this.restaurantId)
+          .gte("paid_at", range.from)
+          .lte("paid_at", range.to)
+          .order("paid_at", { ascending: false })
+          .limit(500)
+          .returns<PaymentRow[]>(),
+      )
+    ).map(toPayment);
+    const ticketIds = [...new Set(payments.map((p) => p.ticketId).filter((id): id is Id => id !== null))];
+    const tickets = new Map<Id, Ticket>();
+    for (let i = 0; i < ticketIds.length; i += 100) {
+      const rows = await this.run(
+        this.db
+          .from("orders")
+          .select(TICKET_SELECT)
+          .eq("restaurant_id", this.restaurantId)
+          .in("id", ticketIds.slice(i, i + 100))
+          .returns<TicketRow[]>(),
+      );
+      for (const r of rows) tickets.set(r.id, toTicket(r));
+    }
+    return payments.map((payment) => {
+      const t = payment.ticketId ? tickets.get(payment.ticketId) : undefined;
+      return { payment, lines: t?.lines ?? [], openedAt: t?.openedAt ?? null, waiterStaffId: t?.waiterStaffId ?? payment.staffId };
+    });
   }
 
   async getCashSummary(shiftId?: Id): Promise<CashSummary> {

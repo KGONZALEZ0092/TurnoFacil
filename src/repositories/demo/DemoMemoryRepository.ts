@@ -15,6 +15,7 @@ import {
 import type {
   BoundDevice,
   CashSummary,
+  ClosedOrder,
   ClockAction,
   CreatedDeviceLink,
   DeviceLink,
@@ -490,12 +491,23 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
       paidAt: this.nowIso(),
     };
     this.state.payments.push(payment);
+    this.state.closedTickets.push(clone(ticket));
     if (input.clientOpId) this.checkoutsByOp.set(`${this.restaurantId}:${input.clientOpId}`, clone(payment));
     this.state.tickets = this.state.tickets.filter((t) => t.id !== ticket.id);
     this.state.groups = this.state.groups.filter((g) => !g.memberIds.includes(table.id));
     table.status = "cleaning";
     (["payments", "tickets", "groups", "floor"] as const).forEach((e) => this.emit(e));
     return clone(payment);
+  }
+
+  async listClosedOrders(range: { from: IsoDateTime; to: IsoDateTime }): Promise<ClosedOrder[]> {
+    return this.state.payments
+      .filter((p) => p.paidAt >= range.from && p.paidAt <= range.to)
+      .sort((a, b) => b.paidAt.localeCompare(a.paidAt))
+      .map((payment) => {
+        const ticket = payment.ticketId ? this.state.closedTickets.find((t) => t.id === payment.ticketId) : undefined;
+        return clone({ payment, lines: ticket?.lines ?? [], openedAt: ticket?.openedAt ?? null, waiterStaffId: ticket?.waiterStaffId ?? payment.staffId });
+      });
   }
 
   async previewTipDistribution(mode: TipSplitMode): Promise<ShiftClosure> {

@@ -13,3 +13,24 @@
     background: #fff !important;
   }
 }
+
+/* Impresión de tickets (pre-cuenta / copia): papel térmico de 58 u 80 mm, solo el ticket. */
+@page receipt80 {
+  size: 80mm 297mm;
+  margin: 0;
+}
+@page receipt58 {
+  size: 58mm 297mm;
+  margin: 0;
+}
+@media print {
+  body:has(.receipt-print) > *:not(.receipt-print) {
+    display: none !important;
+  }
+  .receipt-print-80 {
+    page: receipt80;
+  }
+  .receipt-print-58 {
+    page: receipt58;
+  }
+}

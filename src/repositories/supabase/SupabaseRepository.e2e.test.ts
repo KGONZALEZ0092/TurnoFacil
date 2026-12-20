@@ -100,6 +100,12 @@ describe.skipIf(!URL_ || !SECRET)("SupabaseRepository contra el esquema real (Po
     expect(await phone.getOpenTicket(m1.id)).toBeNull();
     expect(await phone.getCashSummary()).toMatchObject({ cardCents: 1000, cashCents: 400, tipsCents: 130, closedTables: 1 });
 
+    // Histórico de pedidos: el cobro con sus líneas, para revisarlo o reimprimir el ticket.
+    const history = await owner.listClosedOrders({ from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 60_000).toISOString() });
+    expect(history).toHaveLength(1);
+    expect(history[0].payment).toMatchObject({ id: payment.id, totalCents: 1400 });
+    expect(history[0].lines.reduce((a, l) => a + l.priceCents * l.qty, 0)).toBe(1270);
+
     // Fichaje: entrada, pausa, reanudar, salida.
     const t0 = new Date(Date.now() - 60_000).toISOString();
     for (const a of ["in", "pause", "resume", "out"] as const) expect((await phone.clock(carlos.id, a)).action).toBe(a);

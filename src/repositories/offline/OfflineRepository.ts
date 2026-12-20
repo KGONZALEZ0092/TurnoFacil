@@ -323,6 +323,9 @@ export class OfflineRepository implements Repository {
   getCurrentShift() {
     return this.read("getCurrentShift", [], () => this.inner.getCurrentShift());
   }
+  listClosedOrders(range: { from: IsoDateTime; to: IsoDateTime }) {
+    return this.read("listClosedOrders", [range], () => this.inner.listClosedOrders(range));
+  }
   listShiftPayments(shiftId?: Id) {
     return this.read("listShiftPayments", [shiftId], () => this.inner.listShiftPayments(shiftId));
   }

@@ -178,7 +178,7 @@ export const toTicket = (r: TicketRow): Ticket => {
 export interface PaymentRow {
   id: string;
   shift_id: string;
-  ticket_id: string | null;
+  order_id: string | null;
   table_label: string;
   method: Payment["method"];
   subtotal_cents: number;
@@ -192,7 +192,7 @@ export interface PaymentRow {
 export const toPayment = (r: PaymentRow): Payment => ({
   id: r.id,
   shiftId: r.shift_id,
-  ticketId: r.ticket_id,
+  ticketId: r.order_id,
   tableLabel: r.table_label,
   method: r.method,
   subtotalCents: r.subtotal_cents,

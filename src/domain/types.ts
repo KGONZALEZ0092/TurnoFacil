@@ -114,6 +114,15 @@ export interface Ticket {
 
 export type PayMethod = "card" | "cash" | "mixed";
 
+/** Pedido cobrado: el cobro y las líneas tal como se cobraron (para revisar o reimprimir el ticket). */
+export interface ClosedOrder {
+  payment: Payment;
+  /** Vacío si el cobro no tiene comanda asociada (p. ej. datos antiguos). */
+  lines: TicketLine[];
+  openedAt: IsoDateTime | null;
+  waiterStaffId: Id | null;
+}
+
 export interface Payment {
   id: Id;
   shiftId: Id;

@@ -23,6 +23,8 @@ export interface DemoState {
   groups: { id: string; memberIds: string[]; createdAt: string }[];
   menu: MenuItem[];
   tickets: Ticket[];
+  /** Comandas ya cobradas (copia de cómo quedaron al cobrar). */
+  closedTickets: Ticket[];
   shift: Shift;
   closedShifts: Shift[];
   payments: Payment[];
@@ -101,6 +103,55 @@ function demoRotaAndHistory(now: number): { rota: RotaShift[]; history: TimeEntr
   return { rota, history };
 }
 
+
+const DEMO_PRICES: Record<string, [string, number, "bar" | "kitchen"]> = {
+  d1: ["Caña Estrella", 260, "bar"],
+  d2: ["Copa Rioja", 380, "bar"],
+  d3: ["Refresco", 280, "bar"],
+  d4: ["Café Solo", 160, "bar"],
+  f1: ["Patatas Bravas", 750, "kitchen"],
+  f2: ["Croquetas (6u)", 900, "kitchen"],
+  f3: ["Tortilla Española", 650, "kitchen"],
+  f4: ["Pulpo a la Gallega", 1650, "kitchen"],
+};
+
+/**
+ * Pedidos ya cobrados: dos en el turno actual y unos cuantos de los tres días anteriores,
+ * para que el histórico de pedidos tenga algo que enseñar.
+ */
+function demoPastOrders(now: number, currentShiftId: string): { tickets: Ticket[]; payments: Payment[] } {
+  const orders: { minAgo: number; table: string; staff: string; items: [string, number][]; method: Payment["method"]; tip: number; card?: number }[] = [
+    { minAgo: 45, table: "M2", staff: "s1", items: [["d2", 2], ["f4", 1]], method: "card", tip: 200 },
+    { minAgo: 25, table: "T2", staff: "s3", items: [["f1", 1], ["f3", 1], ["d1", 1]], method: "cash", tip: 100 },
+    { minAgo: 60 * 24 - 30, table: "M1", staff: "s1", items: [["d1", 4], ["f2", 1]], method: "card", tip: 0 },
+    { minAgo: 60 * 24 + 40, table: "M4", staff: "s3", items: [["d2", 3], ["f4", 2], ["f1", 1]], method: "mixed", tip: 300, card: 3000 },
+    { minAgo: 60 * 24 + 120, table: "Barra", staff: "s3", items: [["d4", 2]], method: "cash", tip: 0 },
+    { minAgo: 60 * 48 - 60, table: "T1", staff: "s1", items: [["d3", 2], ["f3", 1], ["f2", 1]], method: "card", tip: 150 },
+    { minAgo: 60 * 48 + 30, table: "M3", staff: "s1", items: [["d1", 2], ["f1", 1]], method: "cash", tip: 50 },
+    { minAgo: 60 * 72 - 90, table: "M2", staff: "s3", items: [["d2", 2], ["f2", 2], ["f4", 1]], method: "card", tip: 400 },
+  ];
+  const tickets: Ticket[] = [];
+  const payments: Payment[] = [];
+  orders.forEach((o, i) => {
+    const paidAt = minutesAgo(o.minAgo, now);
+    const openedAt = minutesAgo(o.minAgo + 50, now);
+    const lines = o.items.map(([menuId, qty], j) => {
+      const [name, priceCents, station] = DEMO_PRICES[menuId];
+      return { id: `hl${i}_${j}`, menuItemId: menuId, name, priceCents, qty, station, note: null, status: "ready" as const, sentAt: openedAt, readyAt: openedAt };
+    });
+    const subtotalCents = lines.reduce((a, l) => a + l.priceCents * l.qty, 0);
+    const totalCents = subtotalCents + o.tip;
+    const cardCents = o.method === "card" ? totalCents : o.method === "mixed" ? Math.min(o.card ?? 0, totalCents) : 0;
+    const shiftId = o.minAgo < 8 * 60 ? currentShiftId : `shift-prev-${Math.floor(o.minAgo / (60 * 24))}`;
+    tickets.push({ id: `tk-h${i}`, tableId: "", waiterStaffId: o.staff, openedAt, lastSentAt: openedAt, lines });
+    payments.push({
+      id: `pay_${i + 1}`, shiftId, ticketId: `tk-h${i}`, tableLabel: o.table, method: o.method, subtotalCents, tipCents: o.tip,
+      cardCents, cashCents: totalCents - cardCents, totalCents, staffId: o.staff, paidAt,
+    });
+  });
+  return { tickets, payments };
+}
+
 export function createDemoState(now: number = Date.now()): DemoState {
   const { rota, history } = demoRotaAndHistory(now);
   const el = (e: Omit<FloorElement, "rotationDeg" | "status"> & Partial<Pick<FloorElement, "rotationDeg" | "status">>): FloorElement => ({
@@ -110,6 +161,7 @@ export function createDemoState(now: number = Date.now()): DemoState {
   });
 
   const shift: Shift = { id: "shift-demo-1", openedAt: minutesAgo(8 * 60, now), closedAt: null, tipSplitMode: null };
+  const pastOrders = demoPastOrders(now, shift.id);
 
   return {
     restaurant: {
@@ -177,10 +229,8 @@ export function createDemoState(now: number = Date.now()): DemoState {
     ],
     shift,
     closedShifts: [],
-    payments: [
-      { id: "pay_1", shiftId: shift.id, ticketId: null, tableLabel: "M2", method: "card", subtotalCents: 2450, tipCents: 200, cardCents: 2650, cashCents: 0, totalCents: 2650, staffId: "s1", paidAt: minutesAgo(45, now) },
-      { id: "pay_2", shiftId: shift.id, ticketId: null, tableLabel: "T2", method: "cash", subtotalCents: 1800, tipCents: 100, cardCents: 0, cashCents: 1900, totalCents: 1900, staffId: "s3", paidAt: minutesAgo(25, now) },
-    ],
+    closedTickets: pastOrders.tickets,
+    payments: pastOrders.payments,
     tipAllocations: [],
     staff: [
       { id: "s1", fullName: "Carlos (Sala)", role: "waiter", weight: 1, active: true },
@@ -263,6 +313,7 @@ export function createNewRestaurantState(input: {
       { id: "f2", name: "Plato de ejemplo", category: "food", priceCents: 1200, station: "kitchen", active: true, sortOrder: 0 },
     ],
     tickets: [],
+    closedTickets: [],
     shift: { id: "shift-1", openedAt: at, closedAt: null, tipSplitMode: null },
     closedShifts: [],
     payments: [],

@@ -1,4 +1,5 @@
 import type {
+  ClosedOrder,
   BoundDevice,
   CashSummary,
   ClockAction,
@@ -88,6 +89,8 @@ export interface Repository {
   getCashSummary(shiftId?: Id): Promise<CashSummary>;
   /** Cobro atómico: registra el pago, cierra la comanda, deshace uniones y deja la mesa "por limpiar". */
   checkoutTable(input: CheckoutInput): Promise<Payment>;
+  /** Pedidos cobrados en [from, to] (por hora de cobro), del más reciente al más antiguo. */
+  listClosedOrders(range: { from: IsoDateTime; to: IsoDateTime }): Promise<ClosedOrder[]>;
   /** Calcula el reparto de propinas con las horas fichadas en el turno actual (vista previa, no guarda nada). */
   previewTipDistribution(mode: TipSplitMode): Promise<ShiftClosure>;
   /** Cierra el turno, guarda el reparto de propinas y abre uno nuevo. Solo gerente. */

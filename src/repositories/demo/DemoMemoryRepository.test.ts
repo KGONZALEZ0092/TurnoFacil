@@ -407,3 +407,28 @@ describe("DemoMemoryRepository · cuadrante", () => {
     await expect(repo.upsertRotaShift({ staffId: "s1", date: "4-1-2027", slot: "morning" })).rejects.toMatchObject({ code: "invalid" });
   });
 });
+
+describe("DemoMemoryRepository · histórico de pedidos", () => {
+  it("guarda cada cobro con sus líneas, del más reciente al más antiguo, y filtra por fechas", async () => {
+    const repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => NOW });
+    const all = await repo.listClosedOrders({ from: new Date(NOW - 4 * 86_400_000).toISOString(), to: new Date(NOW).toISOString() });
+    expect(all.length).toBeGreaterThanOrEqual(8);
+    expect(all.map((o) => o.payment.paidAt)).toEqual([...all.map((o) => o.payment.paidAt)].sort().reverse());
+    for (const o of all) {
+      expect(o.lines.reduce((a, l) => a + l.priceCents * l.qty, 0)).toBe(o.payment.subtotalCents);
+      expect(o.payment.cardCents + o.payment.cashCents).toBe(o.payment.totalCents);
+    }
+
+    await repo.sendDraftLines("m1").catch(() => {});
+    const paid = await repo.checkoutTable({ tableId: "m1", method: "card", tipCents: 50 });
+    const today = await repo.listClosedOrders({ from: new Date(NOW - 3_600_000).toISOString(), to: new Date(NOW).toISOString() });
+    expect(today[0].payment.id).toBe(paid.id);
+    expect(today[0].lines.map((l) => l.name)).toEqual(["Caña Estrella", "Patatas Bravas"]);
+    expect(today[0].waiterStaffId).toBe("s1");
+    // Cambiar el precio en la carta no altera el ticket ya cobrado.
+    const cana = (await repo.listMenuItems()).find((m) => m.name === "Caña Estrella")!;
+    await repo.upsertMenuItem({ ...cana, priceCents: 999 });
+    const again = await repo.listClosedOrders({ from: new Date(NOW - 3_600_000).toISOString(), to: new Date(NOW).toISOString() });
+    expect(again[0].lines[0].priceCents).toBe(260);
+  });
+});

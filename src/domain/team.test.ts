@@ -60,3 +60,23 @@ describe("histórico de fichajes", () => {
     expect(csv[2]).toBe('21/12/2026;"Elena; barra";18:00;sin salida;0;2,00;');
   });
 });
+
+describe("ticket impreso", () => {
+  it("agrupa líneas iguales y suma el subtotal", async () => {
+    const { buildReceipt, paymentReference } = await import("./receipt");
+    const line = (name: string, priceCents: number, qty: number) =>
+      ({ id: name + qty, menuItemId: null, name, priceCents, qty, station: "bar", note: null, status: "ready", sentAt: null, readyAt: null }) as const;
+    const r = buildReceipt({
+      kind: "prebill", restaurantName: "Bar", tableLabel: "M1", waiterName: null, at: "2026-12-20T12:00:00Z",
+      lines: [line("Caña", 260, 2), line("Bravas", 750, 1), line("Caña", 260, 1), line("Caña", 300, 1)],
+      payment: null, reference: null,
+    });
+    expect(r.lines).toEqual([
+      { name: "Caña", qty: 3, unitCents: 260, totalCents: 780 },
+      { name: "Bravas", qty: 1, unitCents: 750, totalCents: 750 },
+      { name: "Caña", qty: 1, unitCents: 300, totalCents: 300 },
+    ]);
+    expect(r.subtotalCents).toBe(1830);
+    expect(paymentReference("pay_6f1c-89ab-12cd")).toBe("AB12CD");
+  });
+});

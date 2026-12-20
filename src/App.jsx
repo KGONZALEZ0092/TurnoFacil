@@ -19,6 +19,9 @@ import { WelcomeGuide } from "./features/onboarding/WelcomeGuide";
 import { OfflineStatusBar } from "./features/offline/OfflineStatusBar";
 import { TeamPanel } from "./features/team/TeamPanel";
 import { ClockButton } from "./features/team/ClockButton";
+import { OrderHistory } from "./features/orders/OrderHistory";
+import { ReceiptDialog } from "./features/receipt/ReceiptDialog";
+import { buildReceipt } from "./domain";
 import { DEMO_RESTAURANT_ID } from "./repositories/demo/seed";
 import {
   LayoutGrid,
@@ -60,6 +63,7 @@ import {
   Save,
   RotateCw,
   BookOpen,
+  ReceiptEuro,
   Mail,
   Store,
 } from "lucide-react";
@@ -405,6 +409,7 @@ export default function App() {
   );
 
   const activeSubtotal = useMemo(() => linesSubtotal(activeLines), [activeLines]);
+  const [preBillOpen, setPreBillOpen] = useState(false);
 
   const draftCount = useMemo(
     () => activeLines.filter((l) => l.status === "draft").reduce((acc, l) => acc + l.qty, 0),
@@ -1270,6 +1275,7 @@ export default function App() {
           { id: "floor", label: "Plano", icon: LayoutGrid },
           { id: "kds", label: "Comandas", icon: ClipboardList },
           { id: "cash", label: "Caja", icon: Wallet },
+          { id: "orders", label: "Pedidos", icon: ReceiptEuro },
           { id: "menu", label: "Carta", icon: BookOpen },
           { id: "team", label: "Equipo", icon: Users },
         ]
@@ -1999,6 +2005,9 @@ export default function App() {
             </div>
           )}
 
+          {/* VISTA PEDIDOS (solo gerente): histórico y reimpresión de tickets */}
+          {view === "orders" && accessRole === "manager" && <OrderHistory restaurant={restaurant} staff={staff} />}
+
           {/* VISTA CARTA (solo gerente) */}
           {view === "menu" && accessRole === "manager" && <MenuEditor onToast={showToast} />}
 
@@ -2031,6 +2040,22 @@ export default function App() {
             </div>
           )}
         </main>
+
+        {preBillOpen && activeTable && (
+          <ReceiptDialog
+            data={buildReceipt({
+              kind: "prebill",
+              restaurantName: restaurant?.name ?? "",
+              tableLabel: activeTable.label,
+              waiterName: activeStaff?.fullName ?? null,
+              at: new Date().toISOString(),
+              lines: activeLines,
+              payment: null,
+              reference: null,
+            })}
+            onClose={() => setPreBillOpen(false)}
+          />
+        )}
 
         {/* DRAWER MESA */}
         {activeTable && !checkoutOpen && (
@@ -2134,6 +2159,14 @@ export default function App() {
                   <span>Subtotal</span>
                   <span>{fmtEur(activeSubtotal)}</span>
                 </div>
+                <button
+                  type="button"
+                  disabled={activeSubtotal <= 0}
+                  onClick={() => setPreBillOpen(true)}
+                  className="w-full rounded-xl border border-slate-200 py-2.5 text-xs font-extrabold hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+                >
+                  Pre-cuenta (imprimir)
+                </button>
                 <div className="flex gap-2">
                   {draftCount > 0 && (
                     <button
