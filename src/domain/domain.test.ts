@@ -5,6 +5,7 @@ import { kdsSeverity } from "./kds";
 import { formatEur, parseEurToCents } from "./money";
 import { distributeTips } from "./tips";
 import { clockStateOf, workedHoursByStaff } from "./timeTracking";
+import { isWeakPin, normalizeActivationCode, validateOnboardingInput } from "./onboarding";
 import type { FloorElement, Payment, TimeEntry } from "./types";
 
 describe("money", () => {
@@ -136,5 +137,22 @@ describe("carta", () => {
   it("ordena por categoría y luego por orden", () => {
     const m = (id: string, category: "drinks" | "tapas" | "food", sortOrder: number) => ({ id, name: id, category, sortOrder, priceCents: 1, station: "bar" as const, active: true });
     expect(sortMenu([m("p", "food", 0), m("b2", "drinks", 1), m("t", "tapas", 0), m("b1", "drinks", 0)]).map((x) => x.id)).toEqual(["b1", "b2", "t", "p"]);
+  });
+});
+
+describe("alta del local", () => {
+  const ok = { activationCode: "TF-ALTA-0001", restaurantName: "Bar Pepe", ownerName: "Pepe", ownerEmail: "pepe@bar.es", managerPin: "8271" };
+  it("normaliza el código dictado", () => {
+    expect(normalizeActivationCode(" tf alta-0001 ")).toBe("TF-ALTA-0001");
+    expect(normalizeActivationCode("alta0001")).toBe("TF-ALTA-0001");
+  });
+  it("detecta PIN fáciles", () => {
+    expect(["1111", "1234", "4321", "0123"].map(isWeakPin)).toEqual([true, true, true, true]);
+    expect(["8271", "1243", "0000x"].map(isWeakPin)).toEqual([false, false, false]);
+  });
+  it("valida todos los campos", () => {
+    expect(validateOnboardingInput(ok)).toEqual({});
+    const e = validateOnboardingInput({ activationCode: "123", restaurantName: " ", ownerName: "", ownerEmail: "x", managerPin: "12" });
+    expect(Object.keys(e).sort()).toEqual(["activationCode", "managerPin", "ownerEmail", "ownerName", "restaurantName"]);
   });
 });

@@ -11,7 +11,7 @@ const repository = createDemoRepository({ linkBaseUrl: window.location.origin })
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <RepositoryProvider repository={repository}>
+    <RepositoryProvider repository={repository} onboarding={repository}>
       <App />
     </RepositoryProvider>
   </StrictMode>,

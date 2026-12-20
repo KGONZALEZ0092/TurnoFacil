@@ -49,7 +49,9 @@ import {
   type Repository,
   type StaffInput,
 } from "../Repository";
-import { createDemoState, type DemoEmail, type DemoState } from "./seed";
+import { createDemoState, createNewRestaurantState, DEMO_ACTIVATION_CODES, type DemoEmail, type DemoState } from "./seed";
+import { normalizeActivationCode, validateOnboardingInput, type OnboardingInput } from "../../domain/onboarding";
+import type { ActivationResult, OnboardingService } from "../Onboarding";
 
 const PRINTED_LABEL: Record<DeviceRole, string> = { waiter: "QR Sala", kitchen: "QR Cocina / Barra", manager: "QR Gerente" };
 const DEFAULT_DEVICE_LABEL: Record<DeviceRole, string> = { waiter: "Móvil sala", kitchen: "Pantalla cocina", manager: "Dispositivo gerente" };
@@ -71,9 +73,8 @@ const clone = <T,>(value: T): T => structuredClone(value);
  * reglas de negocio que el servidor (validaciones, cobro atómico, reparto
  * de propinas) para que la demo se comporte igual que producción.
  */
-export class DemoMemoryRepository implements Repository {
+export class DemoMemoryRepository implements Repository, OnboardingService {
   readonly kind = "demo" as const;
-  readonly restaurantId: Id;
 
   private state: DemoState;
   private readonly listeners = new Set<ChangeListener>();
@@ -83,17 +84,62 @@ export class DemoMemoryRepository implements Repository {
 
   constructor(options: DemoRepositoryOptions = {}) {
     this.state = options.state ?? createDemoState();
-    this.restaurantId = this.state.restaurant.id;
     this.now = options.now ?? Date.now;
     this.linkBaseUrl = options.linkBaseUrl ?? "https://turnofacil.es";
+  }
+
+  /** En demo el local puede cambiar (alta de un local nuevo o «Resetear demo»). */
+  get restaurantId(): Id {
+    return this.state.restaurant.id;
+  }
+
+  /** Códigos de activación de un solo uso ya gastados en esta sesión (sobreviven a «Resetear demo»). */
+  private readonly usedActivationCodes = new Set<string>();
+
+  /** Solo demo: siguiente código de activación sin usar, para enseñar el alta. */
+  demoActivationCode(): string | null {
+    return DEMO_ACTIVATION_CODES.find((c) => !this.usedActivationCodes.has(c)) ?? null;
+  }
+
+  /**
+   * Alta de un local nuevo: valida el código (un solo uso) y sustituye la demo por un local
+   * vacío con zonas base, carta de ejemplo, el dueño con su PIN y los 3 QR impresos.
+   */
+  async activateRestaurant(input: OnboardingInput): Promise<ActivationResult> {
+    const errors = validateOnboardingInput(input);
+    const first = Object.values(errors)[0];
+    if (first) throw new RepositoryError("invalid", first);
+    const code = normalizeActivationCode(input.activationCode);
+    if (!(DEMO_ACTIVATION_CODES as readonly string[]).includes(code)) {
+      throw new RepositoryError("forbidden", "Código de activación no válido. Revisa el email de bienvenida o escríbenos.");
+    }
+    if (this.usedActivationCodes.has(code)) {
+      throw new RepositoryError("conflict", "Este código ya se ha usado para dar de alta un local.");
+    }
+    this.usedActivationCodes.add(code);
+    this.state = createNewRestaurantState({
+      restaurantId: this.newId("rest"),
+      name: input.restaurantName.trim(),
+      ownerName: input.ownerName,
+      ownerEmail: input.ownerEmail,
+      managerPin: input.managerPin,
+      tokens: { waiter: this.newToken("waiter"), kitchen: this.newToken("kitchen"), manager: this.newToken("manager") },
+      now: this.now(),
+    });
+    this.emitAll();
+    return { restaurantId: this.state.restaurant.id, ownerStaffId: "owner" };
+  }
+
+  private emitAll(): void {
+    (["restaurant", "floor", "groups", "tickets", "payments", "shift", "staff", "time_entries", "devices", "menu"] as const).forEach((e) =>
+      this.emit(e),
+    );
   }
 
   /** Vuelve al estado inicial de la demo. */
   reset(): void {
     this.state = createDemoState(this.now());
-    (["restaurant", "floor", "groups", "tickets", "payments", "shift", "staff", "time_entries", "devices", "menu"] as const).forEach((e) =>
-      this.emit(e),
-    );
+    this.emitAll();
   }
 
   // ─── utilidades internas ───────────────────────────────────────────────────

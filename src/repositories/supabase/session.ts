@@ -54,12 +54,6 @@ export async function listMyRestaurants(db: SupabaseClient): Promise<RestaurantA
   return rows.map((r) => ({ restaurantId: r.restaurant_id, role: r.role }));
 }
 
-export async function createRestaurant(db: SupabaseClient, name: string): Promise<Id> {
-  const { data, error } = await db.rpc("create_restaurant", { p_name: name });
-  if (error) throw new RepositoryError(error.code === "42501" ? "forbidden" : "invalid", error.message);
-  return data as Id;
-}
-
 /** Latido periódico del dispositivo (última conexión y batería en el panel del gerente). */
 export async function sendDeviceHeartbeat(db: SupabaseClient, battery?: { pct: number; charging: boolean }): Promise<void> {
   await db.rpc("device_heartbeat", {

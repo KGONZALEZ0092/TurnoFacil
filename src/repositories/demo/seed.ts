@@ -163,3 +163,73 @@ export function createDemoState(now: number = Date.now()): DemoState {
     pinGuard: { failures: 0, lockedUntil: null },
   };
 }
+
+/** Códigos de activación válidos en la demo (cada uno sirve una sola vez por sesión). */
+export const DEMO_ACTIVATION_CODES = ["TF-ALTA-0001", "TF-ALTA-0002", "TF-ALTA-0003"] as const;
+
+/**
+ * Local recién dado de alta: zonas base, unas mesas y una carta de ejemplo para editar,
+ * el dueño en Equipo con su PIN y los 3 QR impresos. Sin comandas ni cobros.
+ */
+export function createNewRestaurantState(input: {
+  restaurantId: string;
+  name: string;
+  ownerName: string;
+  ownerEmail: string;
+  managerPin: string;
+  tokens: Record<"waiter" | "kitchen" | "manager", string>;
+  now?: number;
+}): DemoState {
+  const now = input.now ?? Date.now();
+  const at = new Date(now).toISOString();
+  const el = (e: Omit<FloorElement, "rotationDeg" | "status" | "style"> & Partial<Pick<FloorElement, "rotationDeg">>): FloorElement => ({
+    rotationDeg: 0,
+    status: "free",
+    style: "standard",
+    ...e,
+  });
+  const printed = (id: string, role: "waiter" | "kitchen" | "manager", label: string) => ({
+    id, label, role, kind: "printed" as const, token: input.tokens[role], expiresAt: null, revokedAt: null, usedAt: null, createdAt: at,
+  });
+  return {
+    restaurant: { id: input.restaurantId, name: input.name, alertMinutes: 12, hasKitchenDisplay: true, tipSplitMode: "hours" },
+    zones: [
+      { id: "salon", name: "Salón Interior", sortOrder: 0 },
+      { id: "terraza", name: "Terraza", sortOrder: 1 },
+    ],
+    elements: [
+      el({ id: "m1", zoneId: "salon", label: "M1", shape: "square", seats: 4, xPct: 10, yPct: 14, wPct: 16, hPct: 18 }),
+      el({ id: "m2", zoneId: "salon", label: "M2", shape: "square", seats: 4, xPct: 34, yPct: 14, wPct: 16, hPct: 18 }),
+      el({ id: "m3", zoneId: "salon", label: "M3", shape: "rect", seats: 6, xPct: 10, yPct: 48, wPct: 22, hPct: 17 }),
+      el({ id: "b1", zoneId: "salon", label: "Barra", shape: "bar", seats: 4, xPct: 62, yPct: 20, wPct: 28, hPct: 11 }),
+      el({ id: "t1", zoneId: "terraza", label: "T1", shape: "circle", seats: 4, xPct: 12, yPct: 18, wPct: 16, hPct: 20 }),
+      el({ id: "t2", zoneId: "terraza", label: "T2", shape: "circle", seats: 4, xPct: 38, yPct: 18, wPct: 16, hPct: 20 }),
+    ],
+    groups: [],
+    menu: [
+      { id: "d1", name: "Caña", category: "drinks", priceCents: 250, station: "bar", active: true, sortOrder: 0 },
+      { id: "d2", name: "Agua", category: "drinks", priceCents: 180, station: "bar", active: true, sortOrder: 1 },
+      { id: "d3", name: "Café", category: "drinks", priceCents: 150, station: "bar", active: true, sortOrder: 2 },
+      { id: "f1", name: "Ración de ejemplo", category: "tapas", priceCents: 800, station: "kitchen", active: true, sortOrder: 0 },
+      { id: "f2", name: "Plato de ejemplo", category: "food", priceCents: 1200, station: "kitchen", active: true, sortOrder: 0 },
+    ],
+    tickets: [],
+    shift: { id: "shift-1", openedAt: at, closedAt: null, tipSplitMode: null },
+    closedShifts: [],
+    payments: [],
+    tipAllocations: [],
+    staff: [{ id: "owner", fullName: `${input.ownerName.trim()} (Dueño)`, role: "owner", weight: 1, active: true }],
+    pins: { owner: input.managerPin },
+    timeEntries: [],
+    devices: [],
+    deviceLinks: [
+      printed("qr_sala", "waiter", "QR Sala"),
+      printed("qr_cocina", "kitchen", "QR Cocina / Barra"),
+      printed("qr_gerente", "manager", "QR Gerente"),
+    ],
+    ownerEmail: input.ownerEmail.trim().toLowerCase(),
+    managerRequests: [],
+    outbox: [],
+    pinGuard: { failures: 0, lockedUntil: null },
+  };
+}

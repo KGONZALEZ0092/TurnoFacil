@@ -50,7 +50,13 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
   - Un dispositivo de gerente entra siempre con **PIN de gerente** (`verifyPin(pin, { managerOnly: true })`). En Supabase solo tiene permisos mientras está desbloqueado (`manager_unlocked_until`, 12 h); «Bloquear PIN» llama a `lockSession()`.
   - PIN: 5 fallos seguidos bloquean 15 min (`PIN_MAX_FAILURES`, `PIN_LOCK_MINUTES`). Un dispositivo vinculado no cambia de rol por el PIN.
   - En demo el email del dueño se muestra en un «Buzón del dueño» (`DemoMemoryRepository.demoOutbox()`). En producción los correos se encolan en `email_outbox`: **falta la Edge Function que los envíe**.
-  - Pendiente: alta con código de activación y hoja imprimible de QRs; «Soy Gerente» sin dispositivo debe pasar a login con email en producción.
+  - Pendiente: «Soy Gerente» sin dispositivo debe pasar a login con email en producción.
+- **Alta de local** (`src/features/onboarding/`, `src/domain/onboarding.ts`, `src/repositories/Onboarding.ts`): va aparte de `Repository` porque el local aún no existe (`useOnboarding()`).
+  - Código de activación de un solo uso (`TF-XXXX-XXXX`), nombre del local, nombre y **email obligatorio** del dueño, PIN de gerente (se rechazan 1111/1234…).
+  - Crea zonas base, una carta y mesas de ejemplo, el dueño en Equipo y los 3 QR impresos; luego bienvenida con guía rápida.
+  - Demo: `DemoMemoryRepository.activateRestaurant` sustituye la demo por el local nuevo (códigos `TF-ALTA-0001..3`); «Demo guiada» vuelve a Bar La Esquina.
+  - Supabase: `SupabaseOnboarding` exige sesión con email (enlace mágico) y llama a `activate_restaurant` (tabla `activation_codes` con hash; 10 fallos/hora). Sustituye a `create_restaurant`. Falta generar los códigos al cobrar la suscripción.
+- `src/features/devices/QrSheet.tsx`: hoja A4 imprimible con los 3 QR (Gerente en zona recortable). Desde la bienvenida y desde Equipo. `@page` A4 en `index.css`.
 - `src/domain/`: tipos y lógica pura (cobro, propinas, fichajes, KDS, plano). Sin dependencias de UI ni backend. Importes en céntimos.
 - `src/repositories/Repository.ts`: interfaz común, ligada a un `restaurantId`.
   - `demo/DemoMemoryRepository.ts` + `demo/seed.ts` (Bar La Esquina).

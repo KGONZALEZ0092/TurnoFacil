@@ -32,12 +32,35 @@ begin
   raise notice 'ok · %', p_msg;
 end $$;
 
+-- Códigos de activación (los genera la service_role al cobrar la suscripción).
+insert into public.activation_codes (code_hash, expires_at) values
+  (encode(extensions.digest('TF-AAAA-0001', 'sha256'), 'hex'), null),
+  (encode(extensions.digest('TF-BBBB-0002', 'sha256'), 'hex'), null),
+  (encode(extensions.digest('TF-CCCC-0003', 'sha256'), 'hex'), now() - interval '1 day');
+
 set role authenticated;
 
--- ── Gerente A crea su local ─────────────────────────────────────────────────
+-- ── Alta con código de activación ───────────────────────────────────────────
+select pg_temp.expect_error($$ select * from public.activation_codes $$, '%permission denied%');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
+select pg_temp.expect_error($$ select public.activate_restaurant('TF-AAAA-0001', 'Pirata', 'Yo', '9182') $$, '%Entra con tu email%');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a","email":"Diego@BarLaEsquina.es"}', false);
+select pg_temp.check((select public.activate_restaurant('TF-XXXX-9999', 'Bar La Esquina', 'Ana', '9182') ->> 'error') like '%no válido%', 'un código inventado no da de alta');
+select pg_temp.check((select public.activate_restaurant('TF-CCCC-0003', 'Bar La Esquina', 'Ana', '9182') ->> 'error') like '%caducado%', 'un código caducado no da de alta');
+select pg_temp.expect_error($$ select public.activate_restaurant('TF-AAAA-0001', 'Bar La Esquina', 'Ana', '1234') $$, '%demasiado fácil%');
+select set_config('tf.act', public.activate_restaurant('TF-AAAA-0001', 'Bar La Esquina', 'Ana', '9182')::text, false);
+select pg_temp.check((current_setting('tf.act')::jsonb ->> 'ok')::boolean, 'el código válido da de alta el local');
+select set_config('tf.rid', current_setting('tf.act')::jsonb ->> 'restaurant_id', false);
+select pg_temp.check((select count(*) = 2 from public.zones where restaurant_id = current_setting('tf.rid')::uuid), 'el alta crea las zonas base');
+select pg_temp.check((select count(*) = 3 from public.device_links where restaurant_id = current_setting('tf.rid')::uuid and kind = 'printed' and revoked_at is null), 'el alta crea los 3 QR impresos (sala, cocina, gerente)');
+select pg_temp.check((select role = 'owner' from public.staff where id = (current_setting('tf.act')::jsonb ->> 'owner_staff_id')::uuid), 'el dueño queda en Equipo');
+select pg_temp.check((select full_name from public.verify_staff_pin(current_setting('tf.rid')::uuid, '9182', true)) = 'Ana', 'el PIN inicial de gerente funciona');
+reset role;
+select pg_temp.check((select owner_email from public.restaurants where id = current_setting('tf.rid')::uuid) = 'diego@barlaesquina.es', 'el email de la cuenta queda como email del dueño');
+set role authenticated;
+select pg_temp.check((select public.activate_restaurant('TF-AAAA-0001', 'Otro bar', 'Ana', '9182') ->> 'error') like '%ya se ha usado%', 'el código es de un solo uso');
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
-select set_config('tf.rid', public.create_restaurant('Bar La Esquina')::text, false);
-select set_config('tf.zone', (select id::text from public.zones where restaurant_id = current_setting('tf.rid')::uuid), false);
+select set_config('tf.zone', (select id::text from public.zones where restaurant_id = current_setting('tf.rid')::uuid and sort_order = 0), false);
 
 insert into public.floor_elements (restaurant_id, zone_id, label, shape, seats, x_pct, y_pct, w_pct, h_pct)
 values (current_setting('tf.rid')::uuid, current_setting('tf.zone')::uuid, 'M1', 'square', 4, 10, 10, 16, 18);
@@ -57,7 +80,7 @@ select public.set_staff_pin(current_setting('tf.marta')::uuid, '5678');
 select pg_temp.check((select role from public.tf_my_restaurants()) = 'owner', 'el creador del local es owner');
 
 select set_config('tf.token', (select token from public.rotate_printed_link(current_setting('tf.rid')::uuid, 'waiter', false)), false);
-select pg_temp.check((select count(*) = 1 from public.device_links where kind = 'printed' and expires_at is null), 'el gerente crea el QR impreso de sala (sin caducidad)');
+select pg_temp.check((select count(*) = 1 from public.device_links where kind = 'printed' and role = 'waiter' and revoked_at is null and expires_at is null), 'el gerente renueva el QR impreso de sala (sin caducidad)');
 select pg_temp.check((select token from public.get_printed_link(current_setting('tf.rid')::uuid, 'waiter')) = current_setting('tf.token'), 'el gerente puede volver a ver el QR impreso para reimprimirlo');
 select pg_temp.expect_error($$ select token_hash from public.device_links $$, '%permission denied%');
 select pg_temp.expect_error($$ select printed_token from public.device_links $$, '%permission denied%');
@@ -65,8 +88,8 @@ select pg_temp.expect_error($$ select * from public.create_temporary_link(curren
 select pg_temp.expect_error($$ select public.tf_revoke_devices_of_links('{}') $$, '%permission denied%');
 
 -- ── Gerente B no ve nada del local A ────────────────────────────────────────
-select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000b"}', false);
-select public.create_restaurant('Chiringuito B');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000b","email":"b@chiringuito.es"}', false);
+select public.activate_restaurant('TF-BBBB-0002', 'Chiringuito B', 'Bea', '8271');
 select pg_temp.check((select count(*) = 1 from public.restaurants), 'B solo ve su propio local');
 select pg_temp.check((select count(*) = 0 from public.floor_elements), 'B no ve el plano de A');
 select pg_temp.check((select count(*) = 0 from public.staff where restaurant_id = current_setting('tf.rid')::uuid), 'B no ve el equipo de A');
@@ -79,7 +102,6 @@ select pg_temp.expect_error($$ insert into public.floor_elements (restaurant_id,
 -- ── Móvil sin vincular: sin acceso; luego canjea el QR ──────────────────────
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
 select pg_temp.check((select count(*) = 0 from public.floor_elements), 'un móvil sin vincular no ve nada');
-select pg_temp.expect_error($$ select public.create_restaurant('Pirata') $$, '%cuenta de gerente%');
 select pg_temp.expect_error($$ select public.redeem_device_link('token-falso') $$, '%ya no es válido%');
 select public.redeem_device_link(current_setting('tf.token'), 'Móvil de Carlos');
 select pg_temp.check((select role from public.tf_my_restaurants()) = 'waiter', 'el móvil queda vinculado como camarero');
@@ -203,12 +225,7 @@ select pg_temp.expect_error($$ select * from public.create_temporary_link(curren
 select pg_temp.expect_error($$ select owner_email from public.restaurants $$, '%permission denied%');
 select pg_temp.expect_error($$ update public.bound_devices set role = 'manager' $$, '%permission denied%');
 
--- Sin email del dueño no se puede usar el QR de gerente.
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000c","is_anonymous":true}', false);
-select pg_temp.expect_error($$ select public.redeem_device_link(current_setting('tf.mtoken'), 'Portátil') $$, '%email del dueño%');
-reset role;
-update public.restaurants set owner_email = 'diego@barlaesquina.es' where id = current_setting('tf.rid')::uuid;
-set role authenticated;
 
 select set_config('tf.req', (select public.redeem_device_link(current_setting('tf.mtoken'), 'Portátil oficina') -> 'request' ->> 'id'), false);
 select pg_temp.check((select (public.get_manager_bind_request(current_setting('tf.req')::uuid) -> 'request' ->> 'status') = 'pending'), 'escanear el QR de gerente solo crea una solicitud pendiente');

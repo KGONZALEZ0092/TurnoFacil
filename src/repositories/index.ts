@@ -3,8 +3,11 @@ import type { Id } from "../domain/types";
 import { DemoMemoryRepository, type DemoRepositoryOptions } from "./demo/DemoMemoryRepository";
 import { SupabaseRepository } from "./supabase/SupabaseRepository";
 import type { Repository } from "./Repository";
+import type { OnboardingService } from "./Onboarding";
+import { SupabaseOnboarding } from "./supabase/onboarding";
 
 export * from "./Repository";
+export * from "./Onboarding";
 export { DemoMemoryRepository } from "./demo/DemoMemoryRepository";
 export { SupabaseRepository } from "./supabase/SupabaseRepository";
 export { DEMO_RESTAURANT_ID } from "./demo/seed";
@@ -18,4 +21,9 @@ export function createDemoRepository(options?: DemoRepositoryOptions): DemoMemor
 /** Repositorio de producción para un local concreto (la sesión de Supabase Auth debe tener acceso a él). */
 export function createSupabaseRepository(restaurantId: Id): Repository {
   return new SupabaseRepository(getSupabase(), restaurantId);
+}
+
+/** Alta de un local nuevo con código de activación (el dueño debe haber entrado con su email). */
+export function createSupabaseOnboarding(): OnboardingService {
+  return new SupabaseOnboarding(getSupabase());
 }

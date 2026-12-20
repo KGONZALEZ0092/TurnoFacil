@@ -7,6 +7,7 @@ import {
   ChefHat,
   Copy,
   Link2,
+  Printer,
   RefreshCw,
   ShieldCheck,
   Smartphone,
@@ -54,7 +55,7 @@ const btnGhost = `${btn} border border-slate-200 hover:bg-slate-50 dark:border-s
 const card = "rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900";
 
 /** Panel del gerente: QR impresos por rol (ver, reimprimir, renovar), enlaces temporales y dispositivos vinculados. */
-export function DeviceAccessPanel({ onToast }: { onToast: (msg: string) => void }) {
+export function DeviceAccessPanel({ onToast, onPrintSheet }: { onToast: (msg: string) => void; onPrintSheet?: () => void }) {
   const repo = useRepository();
   const { data: devices } = useRepoQuery(["devices"], (r) => r.listDevices(), [] as BoundDevice[]);
   const { data: allLinks } = useRepoQuery(["devices"], (r) => r.listDeviceLinks({ includeInactive: true }), [] as DeviceLink[]);
@@ -81,6 +82,15 @@ export function DeviceAccessPanel({ onToast }: { onToast: (msg: string) => void 
   return (
     <div className="space-y-4">
       {requests.length > 0 && <ManagerRequests requests={requests} onToast={onToast} />}
+
+      {onPrintSheet && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-slate-500">Después de renovar un QR, vuelve a imprimir la hoja y cambia el papel.</p>
+          <button type="button" onClick={onPrintSheet} className={`${btn} bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950`}>
+            <Printer className="h-3.5 w-3.5" /> Imprimir hoja de QR
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
         {PRINTED_ROLES.map((role) => (

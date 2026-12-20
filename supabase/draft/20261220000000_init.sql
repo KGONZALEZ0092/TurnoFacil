@@ -100,6 +100,25 @@ create table public.manager_bind_requests (
 );
 create index manager_bind_requests_pending_idx on public.manager_bind_requests (restaurant_id) where status = 'pending';
 
+-- Códigos de activación (uno por local contratado). Se generan con la service_role al cobrar
+-- la suscripción; solo se guarda su hash. Ningún cliente puede leerlos.
+create table public.activation_codes (
+  id uuid primary key default gen_random_uuid(),
+  code_hash text not null unique,
+  note text,
+  expires_at timestamptz,
+  used_at timestamptz,
+  used_by uuid references auth.users (id) on delete set null,
+  restaurant_id uuid references public.restaurants (id) on delete set null,
+  created_at timestamptz not null default now()
+);
+create table public.activation_attempts (
+  id bigint generated always as identity primary key,
+  auth_user_id uuid not null,
+  success boolean not null,
+  at timestamptz not null default now()
+);
+
 -- Intentos de PIN por sesión (bloqueo tras fallos seguidos). Sin acceso desde clientes.
 create table public.pin_attempts (
   id bigint generated always as identity primary key,
@@ -439,6 +458,8 @@ alter table public.time_entries enable row level security;
 alter table public.manager_bind_requests enable row level security;
 alter table public.pin_attempts enable row level security;
 alter table public.email_outbox enable row level security;
+alter table public.activation_codes enable row level security;
+alter table public.activation_attempts enable row level security;
 
 -- restaurants
 create policy restaurants_select on public.restaurants for select to authenticated
@@ -446,7 +467,7 @@ create policy restaurants_select on public.restaurants for select to authenticat
 create policy restaurants_update on public.restaurants for update to authenticated
   using (public.tf_is_manager(id)) with check (public.tf_is_manager(id));
 
--- memberships (altas solo vía RPC create_restaurant o por el service role)
+-- memberships (altas solo vía RPC activate_restaurant o por el service role)
 create policy memberships_select on public.memberships for select to authenticated
   using (user_id = auth.uid() or public.tf_is_manager(restaurant_id));
 
@@ -504,7 +525,7 @@ create policy time_entries_select on public.time_entries for select to authentic
 
 -- Permisos de tabla: nada para anon; staff sin la columna pin_hash.
 revoke all on all tables in schema public from anon;
-revoke all on public.pin_attempts, public.email_outbox from authenticated;
+revoke all on public.pin_attempts, public.email_outbox, public.activation_codes, public.activation_attempts from authenticated;
 revoke select, insert, update, delete on public.manager_bind_requests from authenticated;
 grant select (id, restaurant_id, label, status, sent_to, created_at, expires_at) on public.manager_bind_requests to authenticated;
 revoke select on public.restaurants from authenticated;
@@ -523,25 +544,64 @@ grant select (id, restaurant_id, label, role, kind, expires_at, revoked_at, used
 -- RPC
 -- ─────────────────────────────────────────────────────────────────────────────
 
--- Alta de un local: quien lo crea queda como owner, con zona y turno iniciales.
-create function public.create_restaurant(p_name text)
-returns uuid
+-- Alta de un local con código de activación de un solo uso (ligado al pago/suscripción).
+-- Quien lo canjea (sesión con email verificado) queda como owner; su email recibe los códigos
+-- del QR de gerente. Crea zonas base, turno, la ficha del dueño con su PIN y los 3 QR impresos.
+-- Devuelve {ok: true, restaurant_id, owner_staff_id} o {ok: false, error}. Los códigos
+-- incorrectos no hacen raise para que el intento cuente (10 fallos por hora y sesión).
+create function public.activate_restaurant(p_code text, p_name text, p_owner_name text, p_manager_pin text)
+returns jsonb
 language plpgsql
 security definer
 set search_path = ''
 as $$
 declare
+  v_email text := lower(auth.jwt() ->> 'email');
+  v_code public.activation_codes;
   v_id uuid;
+  v_owner uuid;
+  v_role text;
 begin
-  if auth.uid() is null or coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false) then
-    raise exception 'Necesitas una cuenta de gerente para crear un local' using errcode = '42501';
+  if auth.uid() is null or coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false) or v_email is null then
+    raise exception 'Entra con tu email para dar de alta el local' using errcode = '42501';
   end if;
-  -- El email de la cuenta del dueño recibe los códigos del QR de gerente.
-  insert into public.restaurants (name, owner_email) values (p_name, auth.jwt() ->> 'email') returning id into v_id;
+  if (select count(*) from public.activation_attempts a
+       where a.auth_user_id = auth.uid() and not a.success and a.at > now() - interval '1 hour') >= 10 then
+    raise exception 'Demasiados códigos incorrectos. Prueba dentro de una hora.' using errcode = '42501';
+  end if;
+  if length(btrim(coalesce(p_name, ''))) not between 2 and 60 or length(btrim(coalesce(p_owner_name, ''))) not between 2 and 60 then
+    raise exception 'Revisa el nombre del local y tu nombre' using errcode = '22023';
+  end if;
+  if p_manager_pin !~ '^\d{4}$' or p_manager_pin = any (array[
+       '0000','1111','2222','3333','4444','5555','6666','7777','8888','9999',
+       '0123','1234','2345','3456','4567','5678','6789','9876','8765','7654','6543','5432','4321','3210']) then
+    raise exception 'PIN demasiado fácil (evita 1111 o 1234)' using errcode = '22023';
+  end if;
+
+  select * into v_code from public.activation_codes
+   where code_hash = encode(extensions.digest(upper(btrim(p_code)), 'sha256'), 'hex')
+   for update;
+  if v_code.id is null or v_code.used_at is not null or (v_code.expires_at is not null and v_code.expires_at <= now()) then
+    insert into public.activation_attempts (auth_user_id, success) values (auth.uid(), false);
+    return jsonb_build_object('ok', false, 'error',
+      case when v_code.used_at is not null then 'Este código ya se ha usado para dar de alta un local.'
+           when v_code.id is not null then 'Este código ha caducado. Escríbenos y te enviamos otro.'
+           else 'Código de activación no válido. Revisa el email de bienvenida o escríbenos.' end);
+  end if;
+
+  insert into public.restaurants (name, owner_email) values (btrim(p_name), v_email) returning id into v_id;
   insert into public.memberships (restaurant_id, user_id, role) values (v_id, auth.uid(), 'owner');
-  insert into public.zones (restaurant_id, name, sort_order) values (v_id, 'Salón Interior', 0);
+  insert into public.zones (restaurant_id, name, sort_order) values (v_id, 'Salón Interior', 0), (v_id, 'Terraza', 1);
   insert into public.shifts (restaurant_id) values (v_id);
-  return v_id;
+  insert into public.staff (restaurant_id, full_name, role, pin_hash)
+  values (v_id, btrim(p_owner_name), 'owner', extensions.crypt(p_manager_pin, extensions.gen_salt('bf', 8)))
+  returning id into v_owner;
+  foreach v_role in array array['waiter', 'kitchen', 'manager'] loop
+    perform public.rotate_printed_link(v_id, v_role, false);
+  end loop;
+  update public.activation_codes set used_at = now(), used_by = auth.uid(), restaurant_id = v_id where id = v_code.id;
+  insert into public.activation_attempts (auth_user_id, success) values (auth.uid(), true);
+  return jsonb_build_object('ok', true, 'restaurant_id', v_id, 'owner_staff_id', v_owner);
 end;
 $$;
 

@@ -327,3 +327,49 @@ describe("DemoMemoryRepository · QR de gerente con segunda barrera", () => {
     expect((await repo.verifyPin("1234"))?.fullName).toMatch(/Carlos/);
   });
 });
+
+describe("DemoMemoryRepository · alta con código de activación", () => {
+  let repo: DemoMemoryRepository;
+  beforeEach(() => {
+    repo = new DemoMemoryRepository({ state: createDemoState(NOW), now: () => NOW });
+  });
+  const input = (over: Partial<Parameters<DemoMemoryRepository["activateRestaurant"]>[0]> = {}) => ({
+    activationCode: "tf alta 0001",
+    restaurantName: "Chiringuito Las Olas",
+    ownerName: "Lucía",
+    ownerEmail: "Lucia@LasOlas.es",
+    managerPin: "8271",
+    ...over,
+  });
+
+  it("crea el local con zonas base, el dueño con su PIN y los 3 QR impresos", async () => {
+    const res = await repo.activateRestaurant(input());
+    expect(repo.restaurantId).toBe(res.restaurantId);
+    expect((await repo.getRestaurant()).name).toBe("Chiringuito Las Olas");
+    expect((await repo.listZones()).map((z) => z.name)).toEqual(["Salón Interior", "Terraza"]);
+    expect(await repo.listStaff()).toEqual([expect.objectContaining({ id: res.ownerStaffId, role: "owner" })]);
+    expect((await repo.verifyPin("8271", { managerOnly: true }))?.id).toBe(res.ownerStaffId);
+    for (const role of ["waiter", "kitchen", "manager"] as const) {
+      expect((await repo.getPrintedLink(role))?.token).toMatch(/^TF-[SCG]-/);
+    }
+    expect(await repo.listDevices()).toEqual([]);
+    // El QR de gerente del local nuevo avisa al email del dueño
+    const r = await repo.redeemDeviceLink((await repo.getPrintedLink("manager"))!.token, "Portátil");
+    expect(r).toMatchObject({ status: "pending_approval", request: { sentTo: "l***@lasolas.es" } });
+  });
+
+  it("el código es de un solo uso, incluso tras resetear la demo", async () => {
+    await repo.activateRestaurant(input());
+    repo.reset();
+    await expect(repo.activateRestaurant(input())).rejects.toMatchObject({ code: "conflict" });
+    expect(repo.demoActivationCode()).toBe("TF-ALTA-0002");
+  });
+
+  it("rechaza códigos inventados y datos incompletos sin tocar la demo", async () => {
+    await expect(repo.activateRestaurant(input({ activationCode: "TF-XXXX-0001" }))).rejects.toMatchObject({ code: "forbidden" });
+    await expect(repo.activateRestaurant(input({ ownerEmail: "sin-arroba" }))).rejects.toMatchObject({ code: "invalid" });
+    await expect(repo.activateRestaurant(input({ managerPin: "1234" }))).rejects.toMatchObject({ message: expect.stringMatching(/fácil/) });
+    expect((await repo.getRestaurant()).name).toBe("Bar La Esquina");
+    expect(repo.demoActivationCode()).toBe("TF-ALTA-0001");
+  });
+});

@@ -13,6 +13,10 @@ import {
 import { repoErrorMessage, useRepoQuery, useRepository } from "./repositories/react";
 import { MenuEditor } from "./features/menu/MenuEditor";
 import { DeviceAccessPanel } from "./features/devices/DeviceAccessPanel";
+import { QrSheet } from "./features/devices/QrSheet";
+import { OnboardingForm } from "./features/onboarding/OnboardingForm";
+import { WelcomeGuide } from "./features/onboarding/WelcomeGuide";
+import { DEMO_RESTAURANT_ID } from "./repositories/demo/seed";
 import {
   LayoutGrid,
   ClipboardList,
@@ -56,6 +60,7 @@ import {
   RotateCw,
   BookOpen,
   Mail,
+  Store,
 } from "lucide-react";
 
 const SHAPE_OPTIONS = [
@@ -292,6 +297,9 @@ export default function App() {
   const [bindError, setBindError] = useState(null);
   // Dispositivo vinculado en este navegador: { deviceId, role, label }
   const [deviceSession, setDeviceSession] = useState(null);
+  // Alta de un local nuevo: null | "form" | { restaurantName, ownerName } (bienvenida)
+  const [onboarding, setOnboarding] = useState(null);
+  const [showQrSheet, setShowQrSheet] = useState(false);
   const [enteredViaDevice, setEnteredViaDevice] = useState(false);
   // QR de gerente: solicitud pendiente de segunda barrera y desbloqueo con PIN de gerente
   const [pendingManager, setPendingManager] = useState(null);
@@ -829,6 +837,42 @@ export default function App() {
   const pendingResolved = pendingStatus?.request?.status;
   const demoMail = repo.kind === "demo" && pendingManager && typeof repo.demoOutbox === "function" ? repo.demoOutbox().at(-1) : null;
 
+  // Hoja de QR imprimible (tras el alta o desde Equipo). Sin modo oscuro: es para papel.
+  if (showQrSheet) {
+    return <QrSheet onClose={() => setShowQrSheet(false)} />;
+  }
+
+  // Alta de un local nuevo con código de activación y bienvenida
+  if (onboarding && !accessRole) {
+    return (
+      <div className={darkMode ? "dark" : ""}>
+        <div className="flex min-h-screen items-center justify-center bg-slate-100 px-4 py-8 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+          {onboarding === "form" ? (
+            <OnboardingForm
+              onCancel={() => setOnboarding(null)}
+              onDone={(_result, input) => {
+                // El local nuevo no tiene dispositivos: lo vinculado a la demo deja de valer aquí.
+                setDeviceSession(null);
+                setEnteredViaDevice(false);
+                setOnboarding({ restaurantName: input.restaurantName.trim(), ownerName: input.ownerName.trim() });
+              }}
+            />
+          ) : (
+            <WelcomeGuide
+              restaurantName={onboarding.restaurantName}
+              ownerName={onboarding.ownerName}
+              onPrintSheet={() => setShowQrSheet(true)}
+              onEnter={async () => {
+                setOnboarding(null);
+                await enterRole("manager");
+              }}
+            />
+          )}
+        </div>
+      </div>
+    );
+  }
+
   // Pantalla: confirmar acceso de gerente (código al email del dueño o aprobación de otro gerente)
   if (pendingManager && !accessRole) {
     const closed = pendingResolved === "rejected" || pendingResolved === "expired";
@@ -1167,11 +1211,25 @@ export default function App() {
             <div className="flex flex-wrap justify-center gap-2">
               <button
                 type="button"
-                onClick={() => enterRole("manager")}
+                onClick={() => {
+                  if (repo.kind === "demo" && repo.restaurantId !== DEMO_RESTAURANT_ID) {
+                    repo.reset();
+                    setDeviceSession(null);
+                  }
+                  void enterRole("manager");
+                }}
                 className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-1.5 text-xs font-bold dark:border-slate-700 dark:bg-slate-900"
               >
                 <Sparkles className="h-3.5 w-3.5 text-emerald-500" />
                 Demo guiada (Bar La Esquina)
+              </button>
+              <button
+                type="button"
+                onClick={() => setOnboarding("form")}
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-4 py-1.5 text-xs font-bold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+              >
+                <Store className="h-3.5 w-3.5" />
+                Dar de alta mi local
               </button>
               {repo.kind === "demo" &&
                 [
@@ -1971,7 +2029,7 @@ export default function App() {
                 </button>
               </div>
 
-              <DeviceAccessPanel onToast={showToast} />
+              <DeviceAccessPanel onToast={showToast} onPrintSheet={() => setShowQrSheet(true)} />
             </div>
           )}
         </main>

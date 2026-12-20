@@ -6,3 +6,4 @@ export * from "./tips";
 export * from "./kds";
 export * from "./timeTracking";
 export * from "./menu";
+export * from "./onboarding";

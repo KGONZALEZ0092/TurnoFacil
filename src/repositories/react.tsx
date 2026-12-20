@@ -1,11 +1,31 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ChangedEntity, Repository } from "./Repository";
 import { RepositoryError } from "./Repository";
+import type { OnboardingService } from "./Onboarding";
 
 const RepositoryContext = createContext<Repository | null>(null);
+const OnboardingContext = createContext<OnboardingService | null>(null);
 
-export function RepositoryProvider({ repository, children }: { repository: Repository; children: ReactNode }) {
-  return <RepositoryContext.Provider value={repository}>{children}</RepositoryContext.Provider>;
+export function RepositoryProvider({
+  repository,
+  onboarding = null,
+  children,
+}: {
+  repository: Repository;
+  /** Alta de locales nuevos (en demo, el propio DemoMemoryRepository). */
+  onboarding?: OnboardingService | null;
+  children: ReactNode;
+}) {
+  return (
+    <RepositoryContext.Provider value={repository}>
+      <OnboardingContext.Provider value={onboarding}>{children}</OnboardingContext.Provider>
+    </RepositoryContext.Provider>
+  );
+}
+
+/** Servicio de alta de locales, o null si esta instalación no permite altas. */
+export function useOnboarding(): OnboardingService | null {
+  return useContext(OnboardingContext);
 }
 
 export function useRepository(): Repository {
