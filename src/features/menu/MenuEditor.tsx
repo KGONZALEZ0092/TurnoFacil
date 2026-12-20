@@ -43,7 +43,7 @@ const draftFrom = (item: MenuItem): Draft => ({
 });
 
 const chip = (active: boolean) =>
-  `min-h-[40px] rounded-xl px-3.5 text-xs font-bold transition ${
+  `min-h-12 rounded-xl px-4 text-sm font-bold transition ${
     active ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200"
   }`;
 
@@ -130,7 +130,7 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
     >
       <div className="flex items-center justify-between">
         <h3 className="text-sm font-extrabold">{draft.id ? "Editar producto" : "Nuevo producto"}</h3>
-        <button type="button" onClick={() => setDraft(null)} className="rounded-lg p-2 hover:bg-slate-100 dark:hover:bg-slate-800" aria-label="Cerrar">
+        <button type="button" onClick={() => setDraft(null)} className="flex h-12 w-12 items-center justify-center rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800" aria-label="Cerrar">
           <X className="h-4 w-4" />
         </button>
       </div>
@@ -195,7 +195,7 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
                 type="button"
                 aria-pressed={!draft.active}
                 onClick={() => setDraft({ ...draft, active: !draft.active })}
-                className={`min-h-[40px] rounded-xl px-3.5 text-xs font-bold ${draft.active ? "bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200" : "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-200"}`}
+                className={`min-h-12 rounded-xl px-4 text-sm font-bold ${draft.active ? "bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200" : "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-200"}`}
               >
                 {draft.active ? "Disponible" : "Agotado"}
               </button>
@@ -240,7 +240,7 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
         <button
           type="button"
           onClick={openNew}
-          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 text-xs font-extrabold text-white hover:bg-emerald-700"
+          className="inline-flex min-h-12 items-center gap-1.5 rounded-xl bg-emerald-600 px-5 text-sm font-extrabold text-white hover:bg-emerald-700"
         >
           <Plus className="h-4 w-4" /> Añadir producto
         </button>
@@ -280,10 +280,10 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
                         {confirmDeleteId === item.id ? (
                           <>
                             <span className="text-xs font-bold text-rose-700 dark:text-rose-300">¿Quitar?</span>
-                            <button type="button" onClick={() => void remove(item)} className="min-h-[44px] rounded-xl bg-rose-600 px-3 text-xs font-bold text-white">
+                            <button type="button" onClick={() => void remove(item)} className="min-h-12 rounded-xl bg-rose-600 px-4 text-sm font-bold text-white">
                               Sí, quitar
                             </button>
-                            <button type="button" onClick={() => setConfirmDeleteId(null)} className="min-h-[44px] rounded-xl border border-slate-300 px-3 text-xs font-bold dark:border-slate-700">
+                            <button type="button" onClick={() => setConfirmDeleteId(null)} className="min-h-12 rounded-xl border border-slate-300 px-4 text-sm font-bold dark:border-slate-700">
                               No
                             </button>
                           </>
@@ -294,7 +294,7 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
                               onClick={() => void toggleAvailable(item)}
                               title={item.active ? "Marcar agotado" : "Marcar disponible"}
                               aria-label={item.active ? `Marcar ${item.name} como agotado` : `Marcar ${item.name} como disponible`}
-                              className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                              className="flex h-12 w-12 items-center justify-center rounded-xl border border-slate-200 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
                             >
                               {item.active ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                             </button>
@@ -306,7 +306,7 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
                                 setConfirmDeleteId(null);
                               }}
                               aria-label={`Editar ${item.name}`}
-                              className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                              className="flex h-12 w-12 items-center justify-center rounded-xl border border-slate-200 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
                             >
                               <Pencil className="h-4 w-4" />
                             </button>
@@ -314,7 +314,7 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
                               type="button"
                               onClick={() => setConfirmDeleteId(item.id)}
                               aria-label={`Quitar ${item.name}`}
-                              className="flex h-11 w-11 items-center justify-center rounded-xl border border-rose-200 text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300"
+                              className="flex h-12 w-12 items-center justify-center rounded-xl border border-rose-200 text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300"
                             >
                               <Trash2 className="h-4 w-4" />
                             </button>

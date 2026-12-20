@@ -50,7 +50,7 @@ const lastSeenLabel = (iso: string | null) => {
   return `Hace ${Math.floor(mins / 60)} h`;
 };
 
-const btn = "inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-bold";
+const btn = "inline-flex min-h-12 items-center justify-center gap-1.5 rounded-xl px-4 text-sm font-bold";
 const btnGhost = `${btn} border border-slate-200 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800`;
 const card = "rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900";
 

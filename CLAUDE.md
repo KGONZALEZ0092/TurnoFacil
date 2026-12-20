@@ -79,6 +79,8 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
   - En el proyecto real el inicio de sesión anónimo está **desactivado**: hay que activarlo para vincular dispositivos.
 - `supabase/tests/`: `real_schema_replica.sql` (réplica generada con `scripts/replica_from_openapi.py`), `supabase_stub.sql` y `real_schema.test.sql` (`npm run test:db`). `src/repositories/supabase/SupabaseRepository.e2e.test.ts` contra PostgREST (`npm run test:e2e:supabase`).
 
+- **Tamaño táctil:** botones ≥ 44–48 px (`min-h-11`/`min-h-12`; acciones principales `min-h-14`). Avisos (toast) arriba, sin tapar «Cobrar». En servicio, vista **Lista** de mesas (por defecto en móvil, se recuerda en `tf.serviceLayout`) o **Mapa**; «Unir mesas» es un modo (se tocan las mesas), sin casillas pequeñas.
+
 ## Comandos
 - `npm run dev` · `npm run build` (incluye `tsc -b`) · `npm test` (vitest) · `npm run test:db` (requiere Postgres local, vars `PG*`) · `npm run test:e2e:supabase` (además `POSTGREST_BIN`).
 - Supabase: `.env` con `VITE_SUPABASE_URL` y `VITE_SUPABASE_PUBLISHABLE_KEY` (ver `.env.example`). Nunca la `service_role` en el cliente.

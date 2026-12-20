@@ -363,6 +363,24 @@ export default function App() {
   const hasUnsavedFloor = floorDraft !== null && floorDirty;
   const [activeTableId, setActiveTableId] = useState(null);
   const [groupSelectIds, setGroupSelectIds] = useState([]);
+  // Unir mesas: se activa el modo y se tocan las mesas (sin casillas diminutas).
+  const [joinMode, setJoinMode] = useState(false);
+  // En servicio, el móvil ve las mesas en lista (tarjetas grandes); el plano sigue disponible.
+  const [serviceLayout, setServiceLayout] = useState(() => {
+    const saved = typeof localStorage !== "undefined" ? localStorage.getItem("tf.serviceLayout") : null;
+    if (saved === "map" || saved === "list") return saved;
+    return typeof window !== "undefined" && window.innerWidth < 640 ? "list" : "map";
+  });
+  const chooseServiceLayout = (layout) => {
+    setServiceLayout(layout);
+    try {
+      localStorage.setItem("tf.serviceLayout", layout);
+    } catch {
+      /* sin almacenamiento: solo para esta sesión */
+    }
+  };
+  const toggleGroupSelect = (id) =>
+    setGroupSelectIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
   const tableGroups = useMemo(
     () =>
@@ -653,7 +671,10 @@ export default function App() {
     if (groupSelectIds.length < 2) return;
     const label = groupSelectIds.map((id) => tables.find((t) => t.id === id)?.label).join("+");
     const group = await runAction(() => repo.createTableGroup(groupSelectIds), `Mesas unidas: ${label}`);
-    if (group) setGroupSelectIds([]);
+    if (group) {
+      setGroupSelectIds([]);
+      setJoinMode(false);
+    }
   };
 
   // Añadir nueva mesa en modo editar plano
@@ -1115,7 +1136,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setDarkMode((d) => !d)}
-            className="absolute right-4 top-4 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 shadow-sm hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            className="absolute right-4 top-4 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white min-h-11 px-3 py-2 text-sm font-bold text-slate-700 shadow-sm hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             title="Cambiar tema"
           >
             {darkMode ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4" />}
@@ -1230,7 +1251,7 @@ export default function App() {
                   }
                   void enterRole("manager");
                 }}
-                className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-1.5 text-xs font-bold dark:border-slate-700 dark:bg-slate-900"
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white min-h-12 px-5 py-2 text-sm font-bold dark:border-slate-700 dark:bg-slate-900"
               >
                 <Sparkles className="h-3.5 w-3.5 text-emerald-500" />
                 Demo guiada (Bar La Esquina)
@@ -1238,7 +1259,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setOnboarding("form")}
-                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-4 py-1.5 text-xs font-bold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 min-h-12 px-5 py-2 text-sm font-bold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
               >
                 <Store className="h-3.5 w-3.5" />
                 Dar de alta mi local
@@ -1253,7 +1274,7 @@ export default function App() {
                     key={role}
                     type="button"
                     onClick={() => simulateScan(role)}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-4 py-1.5 text-xs font-bold text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 min-h-12 px-5 py-2 text-sm font-bold text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300"
                   >
                     <QrCode className="h-3.5 w-3.5" />
                     {label}
@@ -1313,7 +1334,7 @@ export default function App() {
                     key={t.id}
                     type="button"
                     onClick={() => setView(t.id)}
-                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition ${
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl min-h-11 px-4 py-2 text-sm font-bold transition ${
                       view === t.id
                         ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950"
                         : "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
@@ -1340,7 +1361,7 @@ export default function App() {
                 setPinLocked(true);
                 void repo.lockSession().catch(() => {});
               }}
-              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold dark:border-slate-700 dark:bg-slate-800"
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white min-h-11 px-3 py-2 text-sm font-bold dark:border-slate-700 dark:bg-slate-800"
             >
               <KeyRound className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Bloquear PIN</span>
@@ -1350,7 +1371,7 @@ export default function App() {
               onClick={() => {
                 setAccessRole(null);
               }}
-              className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-bold text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
+              className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 min-h-11 px-3 py-2 text-sm font-bold text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
             >
               <LogOut className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Salir</span>
@@ -1358,7 +1379,7 @@ export default function App() {
             <button
               type="button"
               onClick={handleResetDemo}
-              className="rounded-xl border border-slate-200 p-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+              className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
               title="Resetear demo"
             >
               <RotateCcw className="h-4 w-4" />
@@ -1366,7 +1387,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setDarkMode((d) => !d)}
-              className="rounded-xl border border-slate-200 p-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+              className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
               title="Cambiar tema"
             >
               {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -1387,7 +1408,7 @@ export default function App() {
                       key={z.id}
                       type="button"
                       onClick={() => setZoneId(z.id)}
-                      className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
+                      className={`rounded-xl min-h-11 px-4 py-2 text-sm font-bold ${
                         zoneId === z.id
                           ? "bg-slate-900 text-white dark:bg-white dark:text-slate-900"
                           : "bg-white text-slate-600 dark:bg-slate-900 dark:text-slate-300"
@@ -1399,21 +1420,66 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {groupSelectIds.length >= 2 && (
+                  {floorMode === "service" && (
+                    <div className="inline-flex rounded-xl bg-slate-100 p-1 dark:bg-slate-800" role="group" aria-label="Vista de mesas">
+                      {[
+                        ["list", "Lista"],
+                        ["map", "Mapa"],
+                      ].map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-pressed={serviceLayout === id}
+                          onClick={() => chooseServiceLayout(id)}
+                          className={`min-h-11 rounded-lg px-4 text-sm font-bold ${
+                            serviceLayout === id ? "bg-white text-slate-900 shadow dark:bg-slate-950 dark:text-white" : "text-slate-500"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {floorMode === "service" && !joinMode && (
                     <button
                       type="button"
-                      onClick={handleCreateGroup}
-                      className="inline-flex items-center gap-1 rounded-xl bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white"
+                      onClick={() => {
+                        setJoinMode(true);
+                        setGroupSelectIds([]);
+                      }}
+                      className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-sm font-bold text-indigo-800 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200"
                     >
-                      <Link2 className="h-3.5 w-3.5" /> Unir ({groupSelectIds.length})
+                      <Link2 className="h-4 w-4" /> Unir mesas
                     </button>
+                  )}
+                  {floorMode === "service" && joinMode && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={groupSelectIds.length < 2}
+                        onClick={handleCreateGroup}
+                        className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-bold text-white disabled:opacity-50"
+                      >
+                        <Link2 className="h-4 w-4" /> Unir ({groupSelectIds.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setJoinMode(false);
+                          setGroupSelectIds([]);
+                        }}
+                        className="min-h-11 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-bold dark:border-slate-700 dark:bg-slate-900"
+                      >
+                        Cancelar
+                      </button>
+                    </>
                   )}
                   {accessRole === "manager" && (
                     <>
                       <button
                         type="button"
                         onClick={() => setShowSeats((s) => !s)}
-                        className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-bold ${
+                        className={`inline-flex items-center gap-1 rounded-xl border min-h-11 px-4 py-2 text-sm font-bold ${
                           showSeats
                             ? "border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200"
                             : "border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
@@ -1426,7 +1492,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={handleAddTable}
-                            className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-emerald-700"
+                            className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 min-h-11 px-4 py-2 text-sm font-bold text-white hover:bg-emerald-700"
                           >
                             <Plus className="h-3.5 w-3.5" /> Añadir mesa
                           </button>
@@ -1434,14 +1500,14 @@ export default function App() {
                             type="button"
                             disabled={tableHistory.length === 0}
                             onClick={handleUndo}
-                            className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900"
+                            className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white min-h-11 px-4 py-2 text-sm font-bold disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900"
                           >
                             <Undo2 className="h-3.5 w-3.5" /> Deshacer
                           </button>
                           <button
                             type="button"
                             onClick={() => setSnapToGrid((s) => !s)}
-                            className={`rounded-xl border px-2.5 py-1.5 text-xs font-bold ${
+                            className={`rounded-xl border min-h-11 px-3 py-2 text-sm font-bold ${
                               snapToGrid
                                 ? "border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200"
                                 : "border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-900"
@@ -1452,7 +1518,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={handleSaveFloorLayout}
-                            className={`inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-bold text-white ${
+                            className={`inline-flex items-center gap-1 rounded-xl min-h-11 px-4 py-2 text-sm font-bold text-white ${
                               hasUnsavedFloor ? "bg-indigo-600 hover:bg-indigo-700" : "bg-slate-700"
                             }`}
                           >
@@ -1463,7 +1529,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={toggleFloorMode}
-                        className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
+                        className={`rounded-xl min-h-11 px-4 py-2 text-sm font-bold ${
                           floorMode === "edit"
                             ? "bg-amber-500 text-slate-950"
                             : "border border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-900"
@@ -1476,7 +1542,50 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              {floorMode === "service" && joinMode && (
+                <p className="rounded-xl bg-indigo-50 p-3 text-sm font-bold text-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-200">
+                  Toca las mesas que quieres unir y pulsa «Unir».
+                </p>
+              )}
+
+              {floorMode === "service" && serviceLayout === "list" && (
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4" data-testid="table-list">
+                  {visibleTables
+                    .filter((t) => !isStructuralShape(t.shape))
+                    .map((table) => {
+                      const meta = STATUS_META[table.status] || STATUS_META.free;
+                      const ticket = tickets[table.id];
+                      const subtotal = (ticket?.lines || []).reduce((a, l) => a + l.priceCents * l.qty, 0);
+                      const grp = tableGroups.find((g) => g.memberIds.includes(table.id));
+                      const selected = groupSelectIds.includes(table.id);
+                      const minutes = ticket ? Math.max(0, Math.floor((Date.now() - Date.parse(ticket.openedAt)) / 60000)) : null;
+                      return (
+                        <button
+                          key={table.id}
+                          type="button"
+                          onClick={() => (joinMode ? toggleGroupSelect(table.id) : setActiveTableId(table.id))}
+                          aria-pressed={joinMode ? selected : undefined}
+                          aria-label={`Mesa ${table.label}`}
+                          className={`flex min-h-[5.5rem] flex-col justify-between rounded-2xl border-2 p-3 text-left shadow-sm transition active:scale-[0.98] ${meta.bg} ${
+                            selected ? "ring-4 ring-indigo-500 ring-offset-2 dark:ring-offset-slate-900" : ""
+                          }`}
+                        >
+                          <span className="flex items-start justify-between gap-2">
+                            <span className="text-xl font-black leading-tight">{table.label}</span>
+                            {minutes !== null && <span className="text-xs font-bold opacity-70">{minutes} min</span>}
+                          </span>
+                          {grp && <span className="text-xs font-bold">Unida: {grp.label}</span>}
+                          <span className="flex items-end justify-between gap-2">
+                            <span className="text-sm font-bold">{meta.label}</span>
+                            <span className="text-base font-black">{subtotal > 0 ? fmtEur(subtotal) : `${table.seats} pax`}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                </div>
+              )}
+
+              <div className={`grid grid-cols-1 gap-4 lg:grid-cols-12 ${floorMode === "service" && serviceLayout === "list" ? "hidden" : ""}`}>
                 <div
                   ref={canvasRef}
                   onClick={() => floorMode === "edit" && setSelectedEditId(null)}
@@ -1515,7 +1624,9 @@ export default function App() {
                             setSelectedEditId(table.id);
                             return;
                           }
-                          if (!isStructural) setActiveTableId(table.id);
+                          if (isStructural) return;
+                          if (joinMode) toggleGroupSelect(table.id);
+                          else setActiveTableId(table.id);
                         }}
                         style={{
                           left: `${table.xPct}%`,
@@ -1526,7 +1637,7 @@ export default function App() {
                         }}
                         className={`absolute flex select-none flex-col items-center justify-center border-2 shadow-sm transition ${shapeCls} ${
                           customStyle || meta.bg
-                        } ${isGrpSelected ? "ring-2 ring-indigo-500" : ""} ${
+                        } ${isGrpSelected ? "ring-4 ring-indigo-500 ring-offset-2 dark:ring-offset-slate-900" : ""} ${
                           isSelectedEdit ? "ring-2 ring-amber-400 ring-offset-2 dark:ring-offset-slate-900" : ""
                         } ${floorMode === "edit" ? "cursor-grab active:cursor-grabbing" : isStructural ? "cursor-default" : "cursor-pointer"}`}
                       >
@@ -1543,20 +1654,6 @@ export default function App() {
                             </div>
                           )}
                         </div>
-                        {floorMode === "service" && !isStructural && (
-                          <input
-                            type="checkbox"
-                            checked={isGrpSelected}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) =>
-                              setGroupSelectIds((prev) =>
-                                e.target.checked ? [...prev, table.id] : prev.filter((x) => x !== table.id)
-                              )
-                            }
-                            title="Seleccionar para unir mesas"
-                            className="absolute right-1.5 top-1.5 z-20 h-3.5 w-3.5 accent-indigo-600"
-                          />
-                        )}
                       </div>
                     );
                   })}
@@ -1615,7 +1712,7 @@ export default function App() {
                                     true
                                   )
                                 }
-                                className={`rounded-lg border px-2 py-1.5 font-bold ${
+                                className={`min-h-10 rounded-lg border px-2 py-2 font-bold ${
                                   selectedEditElement.shape === opt.id
                                     ? "border-slate-900 bg-slate-900 text-white dark:border-emerald-500 dark:bg-emerald-500 dark:text-slate-950"
                                     : "border-slate-200 dark:border-slate-700"
@@ -1635,7 +1732,7 @@ export default function App() {
                                 key={st.id}
                                 type="button"
                                 onClick={() => updateTableElement(selectedEditElement.id, { style: st.id })}
-                                className={`rounded-lg border px-2 py-1.5 font-bold ${
+                                className={`min-h-10 rounded-lg border px-2 py-2 font-bold ${
                                   (selectedEditElement.style || "standard") === st.id
                                     ? "border-indigo-600 bg-indigo-50 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200"
                                     : "border-slate-200 dark:border-slate-700"
@@ -1660,7 +1757,7 @@ export default function App() {
                                 key={p.id}
                                 type="button"
                                 onClick={() => updateTableElement(selectedEditElement.id, { wPct: p.wPct, hPct: p.hPct }, true)}
-                                className="rounded-lg border border-slate-200 py-1 font-bold hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                                className="min-h-10 rounded-lg border border-slate-200 py-1.5 font-bold hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
                               >
                                 {p.label}
                               </button>
@@ -1673,7 +1770,7 @@ export default function App() {
                               max="65"
                               value={Math.round(selectedEditElement.wPct)}
                               onChange={(e) => updateTableElement(selectedEditElement.id, { wPct: e.target.value })}
-                              className="rounded-lg border border-slate-300 px-2 py-1 font-bold dark:border-slate-700 dark:bg-slate-800"
+                              className="min-h-10 rounded-lg border border-slate-300 px-3 py-1.5 font-bold dark:border-slate-700 dark:bg-slate-800"
                             />
                             <input
                               type="number"
@@ -1681,7 +1778,7 @@ export default function App() {
                               max="55"
                               value={Math.round(selectedEditElement.hPct)}
                               onChange={(e) => updateTableElement(selectedEditElement.id, { hPct: e.target.value })}
-                              className="rounded-lg border border-slate-300 px-2 py-1 font-bold dark:border-slate-700 dark:bg-slate-800"
+                              className="min-h-10 rounded-lg border border-slate-300 px-3 py-1.5 font-bold dark:border-slate-700 dark:bg-slate-800"
                             />
                           </div>
                         </div>
@@ -1712,7 +1809,7 @@ export default function App() {
                                     true
                                   )
                                 }
-                                className="rounded-lg border border-slate-200 py-1 font-bold dark:border-slate-700"
+                                className="min-h-10 rounded-lg border border-slate-200 py-1.5 font-bold dark:border-slate-700"
                               >
                                 {val > 0 && val !== 90 ? `+${val}°` : `${val}°`}
                               </button>
@@ -1752,7 +1849,7 @@ export default function App() {
                               <button
                                 type="button"
                                 onClick={() => setDeleteBlockedId(null)}
-                                className="w-full rounded-lg border border-slate-300 py-1.5 font-bold dark:border-slate-700"
+                                className="min-h-11 w-full rounded-lg border border-slate-300 py-2 font-bold dark:border-slate-700"
                               >
                                 Entendido
                               </button>
@@ -1761,7 +1858,7 @@ export default function App() {
                             <button
                               type="button"
                               onClick={() => handleDeleteElement(selectedEditElement.id)}
-                              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 py-2 font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300"
+                              className="inline-flex w-full items-center justify-center gap-1.5 min-h-12 rounded-xl border border-rose-200 bg-rose-50 py-2.5 font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300"
                             >
                               <Trash2 className="h-4 w-4" /> Eliminar elemento
                             </button>
@@ -1785,7 +1882,7 @@ export default function App() {
                     />
                     <div className="flex items-center gap-1.5">
                       {!isStructuralShape(selectedEditElement.shape) && (
-                        <div className="flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-xs font-bold dark:border-slate-700">
+                        <div className="flex items-center gap-1 rounded-lg border border-slate-200 min-h-10 px-3 py-1.5 text-sm font-bold dark:border-slate-700">
                           <button type="button" onClick={() => updateTableElement(selectedEditElement.id, (c) => ({ seats: c.seats - 1 }))}>-</button>
                           <span className="px-1">{selectedEditElement.seats} pax</span>
                           <button type="button" onClick={() => updateTableElement(selectedEditElement.id, (c) => ({ seats: c.seats + 1 }))}>+</button>
@@ -1794,14 +1891,14 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => updateTableElement(selectedEditElement.id, (c) => ({ rotationDeg: c.rotationDeg + 15 }), true)}
-                        className="rounded-lg border border-slate-200 px-2 py-1 text-xs font-bold dark:border-slate-700"
+                        className="rounded-lg border border-slate-200 min-h-10 px-3 py-1.5 text-sm font-bold dark:border-slate-700"
                       >
                         +15°
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDeleteElement(selectedEditElement.id)}
-                        className="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-bold text-white"
+                        className="rounded-lg bg-rose-600 min-h-10 px-3 py-1.5 text-sm font-bold text-white"
                       >
                         Borrar
                       </button>
@@ -1827,7 +1924,7 @@ export default function App() {
                       key={st}
                       type="button"
                       onClick={() => setKdsStation(st)}
-                      className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
+                      className={`rounded-xl min-h-11 px-4 py-2 text-sm font-bold ${
                         kdsStation === st ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800"
                       }`}
                     >
@@ -1837,7 +1934,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setKdsOnlyDelayed((v) => !v)}
-                    className={`rounded-xl px-3 py-1.5 text-xs font-bold ${
+                    className={`rounded-xl min-h-11 px-4 py-2 text-sm font-bold ${
                       kdsOnlyDelayed ? "bg-amber-500 text-slate-950" : "bg-slate-100 dark:bg-slate-800"
                     }`}
                   >
@@ -1846,7 +1943,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setKdsHideReady((v) => !v)}
-                    className="rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-bold dark:bg-slate-800"
+                    className="rounded-xl bg-slate-100 min-h-11 px-4 py-2 text-sm font-bold dark:bg-slate-800"
                   >
                     {kdsHideReady ? "Ver listas" : "Ocultar listas"}
                   </button>
@@ -1855,14 +1952,14 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setKdsLayout((m) => (m === "compact" ? "grid" : "compact"))}
-                    className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-slate-700"
+                    className="rounded-xl border border-slate-200 min-h-11 px-4 py-2 text-sm font-bold dark:border-slate-700"
                   >
                     {kdsLayout === "compact" ? "Vista: Rejilla" : "Compacto móvil"}
                   </button>
                   <button
                     type="button"
                     onClick={() => setKdsSound((s) => !s)}
-                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold dark:border-slate-700"
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 min-h-11 px-4 py-2 text-sm font-bold dark:border-slate-700"
                   >
                     {kdsSound ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
                     {kdsSound ? "Sonido ON" : "Sonido OFF"}
@@ -1897,7 +1994,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => setExpandedKdsIds((prev) => ({ ...prev, [t.id]: !prev[t.id] }))}
-                            className="text-left"
+                            className="min-h-12 flex-1 text-left"
                           >
                             <span className="text-lg font-black">Mesa {t.label}</span>
                             {isExpanded && sentAt && (
@@ -1914,7 +2011,7 @@ export default function App() {
                               key={l.id}
                               type="button"
                               onClick={() => toggleItemReady(l)}
-                              className={`flex min-h-[48px] w-full items-center justify-between rounded-xl border-2 px-3 py-2 text-left text-sm transition ${
+                              className={`flex min-h-14 w-full items-center justify-between rounded-xl border-2 px-4 py-2 text-left text-base transition ${
                                 l.status === "ready"
                                   ? "border-emerald-400 bg-emerald-50 line-through opacity-75 dark:border-emerald-800 dark:bg-emerald-950/40"
                                   : "border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800/40"
@@ -1924,7 +2021,7 @@ export default function App() {
                                 {l.qty}× {l.name}
                                 {l.note && <span className="ml-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">({l.note})</span>}
                               </span>
-                              <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] font-black uppercase dark:bg-slate-800">
+                              <span className="rounded-lg bg-slate-100 px-3 py-2 text-sm font-black uppercase dark:bg-slate-800">
                                 {l.status === "ready" ? "Reabrir" : "Lista"}
                               </span>
                             </button>
@@ -1963,21 +2060,21 @@ export default function App() {
                 <button
                   type="button"
                   onClick={exportCsv}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold dark:border-slate-700 dark:bg-slate-900"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white min-h-12 px-5 py-2.5 text-sm font-bold dark:border-slate-700 dark:bg-slate-900"
                 >
                   <Download className="h-4 w-4" /> Descargar CSV
                 </button>
                 <button
                   type="button"
                   onClick={() => setCloseShiftConfirm(true)}
-                  className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white"
+                  className="rounded-xl bg-emerald-600 min-h-12 px-5 py-2.5 text-sm font-bold text-white"
                 >
                   Cerrar turno y repartir propinas
                 </button>
               </div>
 
               <div className="rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                <div className="border-b border-slate-100 px-4 py-2.5 text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:border-slate-800">
+                <div className="border-b border-slate-100 px-4 py-3 text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:border-slate-800">
                   Cobros del turno
                 </div>
                 {payments.length === 0 ? (
@@ -1985,7 +2082,7 @@ export default function App() {
                 ) : (
                   <ul className="divide-y divide-slate-100 dark:divide-slate-800">
                     {payments.map((p) => (
-                      <li key={p.id} className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
+                      <li key={p.id} className="flex items-center justify-between gap-3 min-h-14 px-4 py-2 text-sm">
                         <div className="flex items-center gap-2">
                           {p.method === "cash" ? <Banknote className="h-4 w-4 text-emerald-600" /> : p.method === "card" ? <CreditCard className="h-4 w-4 text-indigo-600" /> : <Wallet className="h-4 w-4 text-amber-600" />}
                           <span className="font-bold">Mesa {p.tableLabel}</span>
@@ -2026,7 +2123,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={toggleKitchenDisplay}
-                  className={`rounded-xl px-3.5 py-2 text-xs font-extrabold ${
+                  className={`rounded-xl min-h-12 px-4 py-2.5 text-sm font-extrabold ${
                     hasKitchenDisplay
                       ? "bg-emerald-600 text-white"
                       : "bg-amber-500 text-slate-950"
@@ -2066,7 +2163,7 @@ export default function App() {
                   <h2 className="text-lg font-extrabold">Mesa {activeTable.label}</h2>
                   <p className="text-xs text-slate-500">{STATUS_META[activeTable.status]?.label}</p>
                 </div>
-                <button type="button" onClick={() => setActiveTableId(null)} className="rounded-xl p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800">
+                <button type="button" onClick={() => setActiveTableId(null)} className="flex h-12 w-12 items-center justify-center rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800">
                   <X className="h-5 w-5" />
                 </button>
               </div>
@@ -2077,7 +2174,7 @@ export default function App() {
                     key={st}
                     type="button"
                     onClick={() => setTableStatus(activeTable.id, st)}
-                    className={`flex-1 rounded-lg py-1.5 text-[11px] font-bold ${
+                    className={`flex-1 rounded-lg min-h-12 py-2 text-sm font-bold ${
                       activeTable.status === st ? "bg-slate-900 text-white dark:bg-emerald-500 dark:text-slate-950" : "bg-slate-100 dark:bg-slate-800"
                     }`}
                   >
@@ -2092,7 +2189,7 @@ export default function App() {
                     key={c}
                     type="button"
                     onClick={() => setCategory(c)}
-                    className={`rounded-lg px-3 py-1 text-xs font-bold ${
+                    className={`rounded-lg min-h-11 px-4 py-2 text-sm font-bold ${
                       category === c ? "bg-indigo-600 text-white" : "bg-slate-100 dark:bg-slate-800"
                     }`}
                   >
@@ -2110,7 +2207,7 @@ export default function App() {
                     key={item.id}
                     type="button"
                     onClick={() => addMenuItemToTable(activeTable.id, item)}
-                    className="rounded-xl border border-slate-200 p-2 text-left text-xs hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                    className="min-h-16 rounded-xl border border-slate-200 p-3 text-left text-sm hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
                   >
                     <div className="font-bold">{item.name}</div>
                     <div className="text-[11px] text-slate-500">{fmtEur(item.priceCents)}</div>
@@ -2123,7 +2220,7 @@ export default function App() {
                   <p className="py-4 text-center text-xs text-slate-500">Sin comanda. Toca un producto para añadirlo.</p>
                 ) : (
                   activeLines.map((l) => (
-                    <div key={l.id} className="flex min-h-[44px] items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-1.5 text-xs dark:bg-slate-800/60">
+                    <div key={l.id} className="flex min-h-14 items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2 text-sm dark:bg-slate-800/60">
                       <div className="min-w-0">
                         <div className="truncate font-bold">
                           {l.qty}× {l.name}
@@ -2136,10 +2233,10 @@ export default function App() {
                       <div className="flex items-center gap-1.5">
                         {l.status === "draft" && (
                           <>
-                            <button type="button" onClick={() => changeDraftQty(l, -1)} className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600" aria-label={`Quitar una ${l.name}`}>
+                            <button type="button" onClick={() => changeDraftQty(l, -1)} className="flex h-12 w-12 items-center justify-center rounded-xl border border-slate-300 dark:border-slate-600" aria-label={`Quitar una ${l.name}`}>
                               <Minus className="h-4 w-4" />
                             </button>
-                            <button type="button" onClick={() => changeDraftQty(l, 1)} className="flex h-9 w-9 items-center justify-center rounded-lg border border-slate-300 dark:border-slate-600" aria-label={`Añadir una ${l.name}`}>
+                            <button type="button" onClick={() => changeDraftQty(l, 1)} className="flex h-12 w-12 items-center justify-center rounded-xl border border-slate-300 dark:border-slate-600" aria-label={`Añadir una ${l.name}`}>
                               <Plus className="h-4 w-4" />
                             </button>
                           </>
@@ -2163,7 +2260,7 @@ export default function App() {
                   type="button"
                   disabled={activeSubtotal <= 0}
                   onClick={() => setPreBillOpen(true)}
-                  className="w-full rounded-xl border border-slate-200 py-2.5 text-xs font-extrabold hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+                  className="w-full rounded-xl border border-slate-200 min-h-14 py-3 text-base font-extrabold hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
                 >
                   Pre-cuenta (imprimir)
                 </button>
@@ -2172,7 +2269,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => sendDraftToKds(activeTable.id)}
-                      className="flex-1 rounded-xl bg-amber-500 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-amber-400"
+                      className="flex-1 rounded-xl bg-amber-500 min-h-14 py-3 text-base font-extrabold text-slate-950 hover:bg-amber-400"
                     >
                       Enviar ({draftCount})
                     </button>
@@ -2181,7 +2278,7 @@ export default function App() {
                     type="button"
                     disabled={activeSubtotal <= 0 || (hasKitchenDisplay && draftCount > 0)}
                     onClick={openCheckout}
-                    className="flex-1 rounded-xl bg-emerald-600 py-2.5 text-xs font-extrabold text-white hover:bg-emerald-700 disabled:opacity-40"
+                    className="flex-1 rounded-xl bg-emerald-600 min-h-14 py-3 text-base font-extrabold text-white hover:bg-emerald-700 disabled:opacity-40"
                   >
                     Cobrar {fmtEur(activeSubtotal)}
                   </button>
@@ -2206,21 +2303,21 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setPayMethod("card")}
-                    className={`flex items-center justify-center gap-1 rounded-xl border py-2.5 text-xs font-bold ${payMethod === "card" ? "border-slate-900 bg-slate-900 text-white dark:border-indigo-500 dark:bg-indigo-600" : "border-slate-200 dark:border-slate-700"}`}
+                    className={`flex items-center justify-center gap-1 rounded-xl border min-h-14 py-3 text-base font-bold ${payMethod === "card" ? "border-slate-900 bg-slate-900 text-white dark:border-indigo-500 dark:bg-indigo-600" : "border-slate-200 dark:border-slate-700"}`}
                   >
                     <CreditCard className="h-3.5 w-3.5" /> Tarjeta
                   </button>
                   <button
                     type="button"
                     onClick={() => setPayMethod("cash")}
-                    className={`flex items-center justify-center gap-1 rounded-xl border py-2.5 text-xs font-bold ${payMethod === "cash" ? "border-emerald-700 bg-emerald-700 text-white" : "border-slate-200 dark:border-slate-700"}`}
+                    className={`flex items-center justify-center gap-1 rounded-xl border min-h-14 py-3 text-base font-bold ${payMethod === "cash" ? "border-emerald-700 bg-emerald-700 text-white" : "border-slate-200 dark:border-slate-700"}`}
                   >
                     <Banknote className="h-3.5 w-3.5" /> Efectivo
                   </button>
                   <button
                     type="button"
                     onClick={() => setPayMethod("mixed")}
-                    className={`flex items-center justify-center gap-1 rounded-xl border py-2.5 text-xs font-bold ${payMethod === "mixed" ? "border-indigo-600 bg-indigo-600 text-white" : "border-slate-200 dark:border-slate-700"}`}
+                    className={`flex items-center justify-center gap-1 rounded-xl border min-h-14 py-3 text-base font-bold ${payMethod === "mixed" ? "border-indigo-600 bg-indigo-600 text-white" : "border-slate-200 dark:border-slate-700"}`}
                   >
                     <Wallet className="h-3.5 w-3.5" /> Mixto
                   </button>
@@ -2369,7 +2466,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={confirmCloseShift}
-                className="mt-4 w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white"
+                className="mt-4 w-full rounded-xl bg-emerald-600 min-h-14 py-3 text-base font-bold text-white"
               >
                 Confirmar cierre de turno
               </button>
@@ -2400,7 +2497,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handlePinVerify(pinInput)}
-                className="w-full rounded-xl bg-slate-900 py-2.5 text-xs font-bold text-white dark:bg-emerald-500 dark:text-slate-950"
+                className="w-full rounded-xl bg-slate-900 min-h-14 py-3 text-base font-bold text-white dark:bg-emerald-500 dark:text-slate-950"
               >
                 Entrar
               </button>
@@ -2409,7 +2506,7 @@ export default function App() {
         )}
 
         {toast && (
-          <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-full bg-slate-900 px-4 py-2 text-xs font-bold text-white shadow-lg dark:bg-emerald-500 dark:text-slate-950">
+          <div data-testid="toast" role="status" className="pointer-events-none fixed left-1/2 top-3 z-[70] max-w-[90vw] -translate-x-1/2 rounded-2xl bg-slate-900 px-5 py-3 text-center text-sm font-bold text-white shadow-lg dark:bg-emerald-500 dark:text-slate-950">
             {toast}
           </div>
         )}
