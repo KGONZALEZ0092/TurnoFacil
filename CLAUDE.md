@@ -1,0 +1,44 @@
+# Contexto del Proyecto: TurnoFácil (`turnofacil.es`)
+
+PWA SaaS ligera para la gestión operativa de bares, chiringuitos y restaurantes pequeños en España.
+
+## 1. Filosofía y modelo de negocio
+- **Objetivo:** sustituir el papel, las comandas perdidas, WhatsApp y Excel en sala/barra/cocina sin la complejidad ni el coste de un ERP/TPV fiscal.
+- **No es software fiscal:** operativa interna (sala, comandas, KDS, caja de turno, propinas, fichajes y cuadrantes). Las pre-cuentas son comprobantes internos y **no sustituyen** la facturación legal (Veri*factu / TicketBAI).
+- **Cero hardware obligatorio (BYOD):** móviles del equipo, tablets o portátiles/TPV viejos con navegador moderno. Modo híbrido para locales sin pantalla en cocina.
+- **Modelo SaaS:** suscripción mensual **por local** (sin licencias por dispositivo ni por camarero).
+
+## 2. Stack técnico y arquitectura
+- **Frontend:** TypeScript, React, Vite, Tailwind CSS.
+- **Backend / Datos:** Supabase (PostgreSQL, Auth, Realtime, RLS multi-tenant por `restaurant_id`).
+- **Offline-first (PWA):** manifest instalable + cola local en `IndexedDB`/`localStorage` con reintento automático.
+- **Patrón repositorio desacoplado:** interfaz común con dos implementaciones:
+  1. `SupabaseRepository` (producción, multi-tenant con RLS y Realtime).
+  2. `DemoMemoryRepository` (fallback en memoria para demos sin internet ni datos reales).
+
+## 3. Acceso, roles y seguridad (`/acceso`)
+Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo guiada (Bar La Esquina)**.
+- **Vinculación por QR / enlace (`/vincular?token=...`):** el gerente genera enlaces revocables y con caducidad (`device_links`) que asocian un dispositivo a `restaurant_id` + rol (`waiter` | `kitchen`). Queda en `bound_devices` y se puede revocar.
+- **PIN de 4 dígitos:** validado siempre en servidor (hash vía RPC/Edge Function; nunca PINs en claro en cliente). Botón *"Cambiar de camarero / Bloquear PIN"*.
+- **Roles:**
+  - `owner` / `manager`: acceso total (Plano Servicio/Editar, KDS, Caja, Equipo, Ajustes, QRs/dispositivos).
+  - `waiter`: Plano en modo Servicio, comandas, cobro/pre-cuenta, aviso KDS y fichaje propio. No edita plano, no cierra caja, no toca Equipo.
+  - `kitchen`: KDS a pantalla completa (sin Caja, Equipo ni edición de plano).
+
+## 4. Módulos principales
+1. **Plano (`Plano`)** — zonas configurables; coordenadas en % (0–100) con drag & drop táctil (pointer events) y snap opcional.
+   - *Editar:* mesas (`square`, `rect`, `circle`), `bar`, `wall`, `column`; nombre/alias, `w_pct`/`h_pct`, forma/estilo, rotación (texto siempre horizontal con `rotate(-rotation_deg)`), sillas alrededor. Paredes/columnas con tiradores de redimensionado.
+   - *Servicio:* oculta edición; bottom sheet por mesa con estado (`libre`, `ocupada`, `cuenta pedida`, `por limpiar`), camarero, comanda por categorías, notas rápidas, envío a barra/cocina, unión temporal de mesas y cobro. No se pueden borrar mesas con comanda abierta.
+2. **KDS** — tarjetas en tiempo real con semáforo (`EN TIEMPO`, `DEMORA`, `CRÍTICA`) según `alert_minutes`; filtros (`Todo`, `Barra`, `Cocina`, `Solo demora / críticas`), `Ocultar listas`, `Sonido ON`, botones `Lista` / `Reabrir`. En móvil 1 columna, botones `>= 48px`. Modo sin pantalla (`has_kitchen_display = false`).
+3. **Caja (`Caja`)** — `Efectivo`, `Tarjeta`, `Propinas`, `Mesas cerradas`; cobros del turno, export `CSV`, `Cerrar turno`; reparto de propinas (horas, peso o partes iguales); pre-cuenta imprimible 58/80 mm (`@media print`) como comprobante interno.
+4. **Equipo (`Equipo`)** — alta/edición y reset de PIN; kiosco de fichaje (entrada, pausa, salida); cuadrante semanal con cambios de turno; export mensual de horas en `CSV` para gestoría.
+
+## 5. Reglas de trabajo
+- Código tipado, limpio y desacoplado de la UI: todo cambio debe funcionar en `SupabaseRepository` y en `DemoMemoryRepository`.
+- Filtrar siempre por `restaurant_id` en consultas/mutaciones de Supabase.
+- Legibilidad y objetivos táctiles grandes (uso rápido, manos húmedas).
+
+## Estado actual del código
+- `src/App.jsx` es el **prototipo monolítico** (JS, estado en memoria, datos demo). Se migra de forma incremental a TypeScript y a módulos (`src/domain`, `src/repositories`, `src/features/*`).
+- `tsconfig.json` tiene `allowJs` para convivir durante la migración.
+- Comandos: `npm run dev`, `npm run build` (incluye `tsc -b`), `npm run preview`.
