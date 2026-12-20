@@ -1,0 +1,630 @@
+import type { PostgrestError, RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
+import { computeSettlement, linesSubtotal, summarizePayments } from "../../domain/checkout";
+import { normalizeElement } from "../../domain/floor";
+import { distributeTips } from "../../domain/tips";
+import { workedHoursByStaff } from "../../domain/timeTracking";
+import type {
+  BoundDevice,
+  CashSummary,
+  ClockAction,
+  CreatedDeviceLink,
+  DeviceLink,
+  DeviceRole,
+  FloorElement,
+  Id,
+  IsoDateTime,
+  MenuItem,
+  Payment,
+  Restaurant,
+  RestaurantSettings,
+  Shift,
+  ShiftClosure,
+  Staff,
+  TableGroup,
+  TableStatus,
+  Ticket,
+  TimeEntry,
+  TipSplitMode,
+  Zone,
+} from "../../domain/types";
+import {
+  RepositoryError,
+  isValidPin,
+  type ChangeListener,
+  type ChangedEntity,
+  type CheckoutInput,
+  type Repository,
+  type RepositoryErrorCode,
+  type StaffInput,
+} from "../Repository";
+import {
+  DEVICE_LINK_COLUMNS,
+  STAFF_COLUMNS,
+  fromFloorElementLayout,
+  toBoundDevice,
+  toDeviceLink,
+  toFloorElement,
+  toMenuItem,
+  toPayment,
+  toRestaurant,
+  toShift,
+  toStaff,
+  toTableGroup,
+  toTicket,
+  toTimeEntry,
+  toZone,
+  type BoundDeviceRow,
+  type DeviceLinkRow,
+  type FloorElementRow,
+  type MenuItemRow,
+  type PaymentRow,
+  type RestaurantRow,
+  type ShiftRow,
+  type StaffRow,
+  type TableGroupRow,
+  type TicketLineRow,
+  type TicketRow,
+  type TimeEntryRow,
+  type ZoneRow,
+} from "./mappers";
+
+const TICKET_SELECT =
+  "id, table_id, waiter_staff_id, opened_at, last_sent_at, ticket_lines (id, ticket_id, menu_item_id, name, price_cents, qty, station, note, status, sent_at, ready_at, created_at)";
+
+/** Tabla de Postgres → entidad que se notifica a la UI. */
+const REALTIME_TABLES: Record<string, ChangedEntity> = {
+  restaurants: "restaurant",
+  floor_elements: "floor",
+  table_groups: "groups",
+  tickets: "tickets",
+  ticket_lines: "tickets",
+  payments: "payments",
+  shifts: "shift",
+  staff: "staff",
+  time_entries: "time_entries",
+  bound_devices: "devices",
+};
+
+const ERROR_CODES: Record<string, RepositoryErrorCode> = {
+  "42501": "forbidden", // RLS / permisos / raise ... errcode 42501
+  P0002: "not_found",
+  P0001: "conflict",
+  "23505": "conflict",
+  "23503": "conflict",
+  "22023": "invalid",
+  "23514": "invalid",
+  PGRST116: "not_found", // .single() sin filas
+};
+
+function toRepoError(error: PostgrestError | Error): RepositoryError {
+  if ("code" in error && typeof error.code === "string") {
+    return new RepositoryError(ERROR_CODES[error.code] ?? "invalid", error.message);
+  }
+  return new RepositoryError("network", error.message || "Sin conexión con el servidor");
+}
+
+/** Desenvuelve `{ data, error }` de supabase-js lanzando `RepositoryError`. */
+function unwrap<T>(res: { data: T | null; error: PostgrestError | null }): T {
+  if (res.error) throw toRepoError(res.error);
+  return res.data as T;
+}
+
+const isUuid = (v: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+
+export interface SupabaseRepositoryOptions {
+  /** Origen para construir las URLs de vinculación (por defecto, el de la app). */
+  linkBaseUrl?: string;
+}
+
+/**
+ * Implementación de producción sobre Supabase.
+ *
+ * - Todas las consultas filtran explícitamente por `restaurant_id`, además de
+ *   la RLS del servidor (defensa en profundidad).
+ * - Las operaciones sensibles van por RPC (`checkout_table`, `close_shift`,
+ *   `verify_staff_pin`, `clock_staff`, `create_device_link`…).
+ */
+export class SupabaseRepository implements Repository {
+  readonly kind = "supabase" as const;
+  private channel: RealtimeChannel | null = null;
+  private readonly listeners = new Set<ChangeListener>();
+  private readonly linkBaseUrl: string;
+
+  constructor(
+    private readonly db: SupabaseClient,
+    readonly restaurantId: Id,
+    options: SupabaseRepositoryOptions = {},
+  ) {
+    this.linkBaseUrl = options.linkBaseUrl ?? (typeof window !== "undefined" ? window.location.origin : "https://turnofacil.es");
+  }
+
+  private async run<T>(query: PromiseLike<{ data: T | null; error: PostgrestError | null }>): Promise<T> {
+    try {
+      return unwrap(await query);
+    } catch (err) {
+      if (err instanceof RepositoryError) throw err;
+      throw toRepoError(err as Error);
+    }
+  }
+
+  // ─── Local ─────────────────────────────────────────────────────────────────
+
+  async getRestaurant(): Promise<Restaurant> {
+    const row = await this.run(
+      this.db.from("restaurants").select("id, name, alert_minutes, has_kitchen_display, tip_split_mode").eq("id", this.restaurantId).single<RestaurantRow>(),
+    );
+    return toRestaurant(row);
+  }
+
+  async updateSettings(patch: Partial<RestaurantSettings>): Promise<Restaurant> {
+    const row = await this.run(
+      this.db
+        .from("restaurants")
+        .update({
+          ...(patch.name !== undefined && { name: patch.name.trim() }),
+          ...(patch.alertMinutes !== undefined && { alert_minutes: patch.alertMinutes }),
+          ...(patch.hasKitchenDisplay !== undefined && { has_kitchen_display: patch.hasKitchenDisplay }),
+          ...(patch.tipSplitMode !== undefined && { tip_split_mode: patch.tipSplitMode }),
+        })
+        .eq("id", this.restaurantId)
+        .select("id, name, alert_minutes, has_kitchen_display, tip_split_mode")
+        .single<RestaurantRow>(),
+    );
+    return toRestaurant(row);
+  }
+
+  // ─── Plano ─────────────────────────────────────────────────────────────────
+
+  async listZones(): Promise<Zone[]> {
+    const rows = await this.run(
+      this.db.from("zones").select("id, name, sort_order").eq("restaurant_id", this.restaurantId).order("sort_order").returns<ZoneRow[]>(),
+    );
+    return rows.map(toZone);
+  }
+
+  async listFloorElements(zoneId?: Id): Promise<FloorElement[]> {
+    let q = this.db.from("floor_elements").select("*").eq("restaurant_id", this.restaurantId);
+    if (zoneId) q = q.eq("zone_id", zoneId);
+    const rows = await this.run(q.order("created_at").returns<FloorElementRow[]>());
+    return rows.map(toFloorElement);
+  }
+
+  async saveFloorLayout(zoneId: Id, elements: FloorElement[]): Promise<FloorElement[]> {
+    if (elements.some((e) => e.zoneId !== zoneId)) throw new RepositoryError("invalid", "Hay elementos de otra zona");
+    const prepared = elements.map((e) => normalizeElement({ ...e, id: isUuid(e.id) ? e.id : crypto.randomUUID() }));
+
+    const existing = await this.listFloorElements(zoneId);
+    const keep = new Set(prepared.map((e) => e.id));
+    const removedIds = existing.filter((e) => !keep.has(e.id)).map((e) => e.id);
+    // Primero las bajas: si alguna mesa tiene comanda abierta el servidor lo rechaza y no se toca nada más.
+    if (removedIds.length > 0) {
+      await this.run(this.db.from("floor_elements").delete().eq("restaurant_id", this.restaurantId).in("id", removedIds));
+    }
+    if (prepared.length > 0) {
+      await this.run(
+        this.db.from("floor_elements").upsert(prepared.map((e) => fromFloorElementLayout(e, this.restaurantId)), { onConflict: "id" }),
+      );
+    }
+    return this.listFloorElements(zoneId);
+  }
+
+  async setTableStatus(tableId: Id, status: TableStatus): Promise<void> {
+    await this.run(this.db.from("floor_elements").update({ status }).eq("restaurant_id", this.restaurantId).eq("id", tableId));
+  }
+
+  async deleteFloorElement(elementId: Id): Promise<void> {
+    const rows = await this.run(
+      this.db.from("floor_elements").delete().eq("restaurant_id", this.restaurantId).eq("id", elementId).select("id"),
+    );
+    if (rows.length === 0) throw new RepositoryError("forbidden", "No se pudo borrar el elemento (¿permisos de gerente?)");
+  }
+
+  async listTableGroups(): Promise<TableGroup[]> {
+    const rows = await this.run(
+      this.db.from("table_groups").select("id, member_ids, created_at").eq("restaurant_id", this.restaurantId).returns<TableGroupRow[]>(),
+    );
+    return rows.map(toTableGroup);
+  }
+
+  async createTableGroup(memberIds: Id[]): Promise<TableGroup> {
+    const ids = [...new Set(memberIds)];
+    if (ids.length < 2) throw new RepositoryError("invalid", "Selecciona al menos dos mesas para unirlas");
+    const groups = await this.listTableGroups();
+    if (groups.some((g) => g.memberIds.some((id) => ids.includes(id)))) {
+      throw new RepositoryError("conflict", "Alguna de las mesas ya está unida a otra");
+    }
+    const row = await this.run(
+      this.db
+        .from("table_groups")
+        .insert({ restaurant_id: this.restaurantId, member_ids: ids })
+        .select("id, member_ids, created_at")
+        .single<TableGroupRow>(),
+    );
+    return toTableGroup(row);
+  }
+
+  async dissolveTableGroup(groupId: Id): Promise<void> {
+    await this.run(this.db.from("table_groups").delete().eq("restaurant_id", this.restaurantId).eq("id", groupId));
+  }
+
+  // ─── Carta y comandas ──────────────────────────────────────────────────────
+
+  async listMenuItems(): Promise<MenuItem[]> {
+    const rows = await this.run(
+      this.db
+        .from("menu_items")
+        .select("id, name, category, price_cents, station, active, sort_order")
+        .eq("restaurant_id", this.restaurantId)
+        .eq("active", true)
+        .order("category")
+        .order("sort_order")
+        .returns<MenuItemRow[]>(),
+    );
+    return rows.map(toMenuItem);
+  }
+
+  async listOpenTickets(): Promise<Ticket[]> {
+    const rows = await this.run(
+      this.db.from("tickets").select(TICKET_SELECT).eq("restaurant_id", this.restaurantId).eq("status", "open").returns<TicketRow[]>(),
+    );
+    return rows.map(toTicket);
+  }
+
+  async getOpenTicket(tableId: Id): Promise<Ticket | null> {
+    const row = await this.run(
+      this.db
+        .from("tickets")
+        .select(TICKET_SELECT)
+        .eq("restaurant_id", this.restaurantId)
+        .eq("table_id", tableId)
+        .eq("status", "open")
+        .maybeSingle<TicketRow>(),
+    );
+    return row ? toTicket(row) : null;
+  }
+
+  private async getOrOpenTicket(tableId: Id, staffId?: Id): Promise<Ticket> {
+    const current = await this.getOpenTicket(tableId);
+    if (current) return current;
+    const res = await this.db
+      .from("tickets")
+      .insert({ restaurant_id: this.restaurantId, table_id: tableId, waiter_staff_id: staffId ?? null })
+      .select(TICKET_SELECT)
+      .single<TicketRow>();
+    // Si otro camarero abrió la comanda a la vez, usamos la suya.
+    if (res.error?.code === "23505") {
+      const again = await this.getOpenTicket(tableId);
+      if (again) return again;
+    }
+    return toTicket(unwrap(res));
+  }
+
+  async addLine(tableId: Id, menuItemId: Id, opts: { note?: string; staffId?: Id } = {}): Promise<Ticket> {
+    const item = await this.run(
+      this.db
+        .from("menu_items")
+        .select("id, name, category, price_cents, station, active, sort_order")
+        .eq("restaurant_id", this.restaurantId)
+        .eq("id", menuItemId)
+        .eq("active", true)
+        .maybeSingle<MenuItemRow>(),
+    );
+    if (!item) throw new RepositoryError("not_found", "Producto no disponible");
+
+    const ticket = await this.getOrOpenTicket(tableId, opts.staffId);
+    const note = opts.note?.trim() || null;
+    const existing = ticket.lines.find((l) => l.status === "draft" && l.menuItemId === item.id && l.note === note);
+    if (existing) {
+      await this.run(
+        this.db.from("ticket_lines").update({ qty: existing.qty + 1 }).eq("restaurant_id", this.restaurantId).eq("id", existing.id),
+      );
+    } else {
+      await this.run(
+        this.db.from("ticket_lines").insert({
+          restaurant_id: this.restaurantId,
+          ticket_id: ticket.id,
+          menu_item_id: item.id,
+          name: item.name,
+          price_cents: item.price_cents,
+          qty: 1,
+          station: item.station,
+          note,
+        }),
+      );
+    }
+    await this.run(
+      this.db.from("floor_elements").update({ status: "occupied" }).eq("restaurant_id", this.restaurantId).eq("id", tableId).eq("status", "free"),
+    );
+    return (await this.getOpenTicket(tableId))!;
+  }
+
+  async setDraftLineQty(lineId: Id, qty: number): Promise<Ticket> {
+    if (!Number.isInteger(qty) || qty < 0) throw new RepositoryError("invalid", "Cantidad no válida");
+    const line = await this.run(
+      this.db
+        .from("ticket_lines")
+        .select("id, ticket_id, status, tickets!inner(table_id)")
+        .eq("restaurant_id", this.restaurantId)
+        .eq("id", lineId)
+        .single<Pick<TicketLineRow, "id" | "ticket_id" | "status"> & { tickets: { table_id: string } }>(),
+    );
+    if (line.status !== "draft") throw new RepositoryError("conflict", "La línea ya se envió a barra/cocina");
+    const q = this.db.from("ticket_lines");
+    await this.run(
+      qty === 0
+        ? q.delete().eq("restaurant_id", this.restaurantId).eq("id", lineId)
+        : q.update({ qty }).eq("restaurant_id", this.restaurantId).eq("id", lineId),
+    );
+    const ticket = await this.getOpenTicket(line.tickets.table_id);
+    if (!ticket) throw new RepositoryError("not_found", "Comanda no encontrada");
+    return ticket;
+  }
+
+  async sendDraftLines(tableId: Id): Promise<Ticket> {
+    const ticket = await this.getOpenTicket(tableId);
+    if (!ticket || !ticket.lines.some((l) => l.status === "draft")) {
+      throw new RepositoryError("invalid", "No hay nada pendiente de enviar");
+    }
+    const { hasKitchenDisplay } = await this.getRestaurant();
+    const at = new Date().toISOString();
+    await this.run(
+      this.db
+        .from("ticket_lines")
+        .update({ status: hasKitchenDisplay ? "sent" : "ready", sent_at: at, ready_at: hasKitchenDisplay ? null : at })
+        .eq("restaurant_id", this.restaurantId)
+        .eq("ticket_id", ticket.id)
+        .eq("status", "draft"),
+    );
+    await this.run(this.db.from("tickets").update({ last_sent_at: at }).eq("restaurant_id", this.restaurantId).eq("id", ticket.id));
+    return (await this.getOpenTicket(tableId))!;
+  }
+
+  async markLineReady(lineId: Id): Promise<void> {
+    await this.run(
+      this.db
+        .from("ticket_lines")
+        .update({ status: "ready", ready_at: new Date().toISOString() })
+        .eq("restaurant_id", this.restaurantId)
+        .eq("id", lineId)
+        .neq("status", "draft"),
+    );
+  }
+
+  async reopenLine(lineId: Id): Promise<void> {
+    await this.run(
+      this.db
+        .from("ticket_lines")
+        .update({ status: "sent", ready_at: null })
+        .eq("restaurant_id", this.restaurantId)
+        .eq("id", lineId)
+        .eq("status", "ready"),
+    );
+  }
+
+  // ─── Caja ──────────────────────────────────────────────────────────────────
+
+  async getCurrentShift(): Promise<Shift> {
+    const row = await this.run(this.db.rpc("current_shift", { p_restaurant_id: this.restaurantId }).single<ShiftRow>());
+    return toShift(row);
+  }
+
+  async listShiftPayments(shiftId?: Id): Promise<Payment[]> {
+    const id = shiftId ?? (await this.getCurrentShift()).id;
+    const rows = await this.run(
+      this.db
+        .from("payments")
+        .select("*")
+        .eq("restaurant_id", this.restaurantId)
+        .eq("shift_id", id)
+        .order("paid_at", { ascending: false })
+        .returns<PaymentRow[]>(),
+    );
+    return rows.map(toPayment);
+  }
+
+  async getCashSummary(shiftId?: Id): Promise<CashSummary> {
+    return summarizePayments(await this.listShiftPayments(shiftId));
+  }
+
+  async checkoutTable(input: CheckoutInput): Promise<Payment> {
+    const ticket = await this.getOpenTicket(input.tableId);
+    if (!ticket || ticket.lines.length === 0) throw new RepositoryError("invalid", "La mesa no tiene nada que cobrar");
+    const tipCents = Math.max(0, Math.round(input.tipCents));
+    const settlement = computeSettlement({
+      method: input.method,
+      subtotalCents: linesSubtotal(ticket.lines),
+      tipCents,
+      cardCents: input.cardCents,
+      cashGivenCents: input.cashGivenCents,
+    });
+    if (!settlement.settled) throw new RepositoryError("invalid", "El cobro no está completo");
+    // El servidor vuelve a calcular el subtotal y rechaza el cobro si no cuadra.
+    const row = await this.run(
+      this.db
+        .rpc("checkout_table", {
+          p_table_id: input.tableId,
+          p_method: input.method,
+          p_tip_cents: tipCents,
+          p_card_cents: settlement.cardCents,
+          p_cash_cents: settlement.cashCents,
+          p_staff_id: input.staffId ?? null,
+        })
+        .single<PaymentRow>(),
+    );
+    return toPayment(row);
+  }
+
+  async previewTipDistribution(mode: TipSplitMode): Promise<ShiftClosure> {
+    const shift = await this.getCurrentShift();
+    const closedAt = new Date().toISOString();
+    // Margen hacia atrás para incluir a quien fichó antes de abrir el turno.
+    const from = new Date(Date.parse(shift.openedAt) - 24 * 3_600_000).toISOString();
+    const [totals, staff, entries] = await Promise.all([
+      this.getCashSummary(shift.id),
+      this.listStaff(),
+      this.listTimeEntries({ from, to: closedAt }),
+    ]);
+    const hours = workedHoursByStaff(entries, shift.openedAt, closedAt);
+    const allocations = distributeTips(
+      totals.tipsCents,
+      staff.filter((s) => s.active).map((s) => ({ staff: s, hoursWorked: hours.get(s.id) ?? 0 })),
+      mode,
+    );
+    return { shift: { ...shift, closedAt, tipSplitMode: mode }, totals, allocations };
+  }
+
+  async closeShift(mode: TipSplitMode): Promise<ShiftClosure> {
+    const preview = await this.previewTipDistribution(mode);
+    const row = await this.run(
+      this.db
+        .rpc("close_shift", { p_restaurant_id: this.restaurantId, p_mode: mode, p_allocations: preview.allocations })
+        .single<ShiftRow>(),
+    );
+    return { ...preview, shift: toShift(row) };
+  }
+
+  // ─── Equipo y fichajes ─────────────────────────────────────────────────────
+
+  async listStaff(): Promise<Staff[]> {
+    const rows = await this.run(
+      this.db.from("staff").select(STAFF_COLUMNS).eq("restaurant_id", this.restaurantId).order("full_name").returns<StaffRow[]>(),
+    );
+    return rows.map(toStaff);
+  }
+
+  async verifyPin(pin: string): Promise<Staff | null> {
+    if (!isValidPin(pin)) return null;
+    const rows = (await this.run(this.db.rpc("verify_staff_pin", { p_restaurant_id: this.restaurantId, p_pin: pin }))) as StaffRow[] | null;
+    return rows?.[0] ? toStaff(rows[0]) : null;
+  }
+
+  async upsertStaff(input: StaffInput): Promise<Staff> {
+    const fullName = input.fullName.trim();
+    if (!fullName) throw new RepositoryError("invalid", "El nombre es obligatorio");
+    const values = {
+      full_name: fullName,
+      role: input.role,
+      ...(input.weight !== undefined && { weight: input.weight }),
+      ...(input.active !== undefined && { active: input.active }),
+    };
+    const q = input.id
+      ? this.db.from("staff").update(values).eq("restaurant_id", this.restaurantId).eq("id", input.id)
+      : this.db.from("staff").insert({ ...values, restaurant_id: this.restaurantId });
+    const row = await this.run(q.select(STAFF_COLUMNS).single<StaffRow>());
+    return toStaff(row);
+  }
+
+  async setStaffPin(staffId: Id, pin: string): Promise<void> {
+    if (!isValidPin(pin)) throw new RepositoryError("invalid", "El PIN debe tener 4 dígitos");
+    await this.run(this.db.rpc("set_staff_pin", { p_staff_id: staffId, p_pin: pin }));
+  }
+
+  async clock(staffId: Id, action: ClockAction): Promise<TimeEntry> {
+    const row = await this.run(this.db.rpc("clock_staff", { p_staff_id: staffId, p_action: action }).single<TimeEntryRow>());
+    return toTimeEntry(row);
+  }
+
+  async listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]> {
+    let q = this.db
+      .from("time_entries")
+      .select("id, staff_id, action, at, correction_reason")
+      .eq("restaurant_id", this.restaurantId)
+      .gte("at", range.from)
+      .lte("at", range.to);
+    if (range.staffId) q = q.eq("staff_id", range.staffId);
+    const rows = await this.run(q.order("at").returns<TimeEntryRow[]>());
+    return rows.map(toTimeEntry);
+  }
+
+  // ─── Dispositivos ──────────────────────────────────────────────────────────
+
+  async listDevices(): Promise<BoundDevice[]> {
+    const rows = await this.run(
+      this.db
+        .from("bound_devices")
+        .select("id, label, role, last_seen_at, battery_pct, charging, revoked_at")
+        .eq("restaurant_id", this.restaurantId)
+        .order("created_at")
+        .returns<BoundDeviceRow[]>(),
+    );
+    return rows.map(toBoundDevice);
+  }
+
+  async revokeDevice(deviceId: Id): Promise<void> {
+    await this.run(
+      this.db
+        .from("bound_devices")
+        .update({ revoked_at: new Date().toISOString() })
+        .eq("restaurant_id", this.restaurantId)
+        .eq("id", deviceId)
+        .is("revoked_at", null),
+    );
+  }
+
+  async listDeviceLinks(): Promise<DeviceLink[]> {
+    const rows = await this.run(
+      this.db
+        .from("device_links")
+        .select(DEVICE_LINK_COLUMNS)
+        .eq("restaurant_id", this.restaurantId)
+        .order("created_at", { ascending: false })
+        .returns<DeviceLinkRow[]>(),
+    );
+    return rows.map(toDeviceLink);
+  }
+
+  async createDeviceLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink> {
+    const label = input.label.trim();
+    if (!label) throw new RepositoryError("invalid", "Pon un nombre al enlace (p. ej. «Tablet cocina»)");
+    const created = await this.run(
+      this.db
+        .rpc("create_device_link", {
+          p_restaurant_id: this.restaurantId,
+          p_role: input.role,
+          p_label: label,
+          p_ttl_minutes: Math.round(input.ttlMinutes),
+        })
+        .single<{ id: string; token: string; expires_at: string }>(),
+    );
+    return {
+      link: { id: created.id, label, role: input.role, expiresAt: created.expires_at, revokedAt: null, usedAt: null },
+      token: created.token,
+      url: `${this.linkBaseUrl}/vincular?token=${encodeURIComponent(created.token)}`,
+    };
+  }
+
+  async revokeDeviceLink(linkId: Id): Promise<void> {
+    await this.run(
+      this.db
+        .from("device_links")
+        .update({ revoked_at: new Date().toISOString() })
+        .eq("restaurant_id", this.restaurantId)
+        .eq("id", linkId)
+        .is("revoked_at", null),
+    );
+  }
+
+  // ─── Realtime ──────────────────────────────────────────────────────────────
+
+  subscribe(listener: ChangeListener): () => void {
+    this.listeners.add(listener);
+    if (!this.channel) {
+      let channel = this.db.channel(`tf:${this.restaurantId}`);
+      for (const [table, entity] of Object.entries(REALTIME_TABLES)) {
+        const filter = table === "restaurants" ? `id=eq.${this.restaurantId}` : `restaurant_id=eq.${this.restaurantId}`;
+        channel = channel.on("postgres_changes", { event: "*", schema: "public", table, filter }, () =>
+          this.listeners.forEach((l) => l(entity)),
+        );
+      }
+      this.channel = channel.subscribe();
+    }
+    return () => {
+      this.listeners.delete(listener);
+      if (this.listeners.size === 0 && this.channel) {
+        void this.db.removeChannel(this.channel);
+        this.channel = null;
+      }
+    };
+  }
+}
+

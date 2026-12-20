@@ -39,6 +39,15 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
 - Legibilidad y objetivos táctiles grandes (uso rápido, manos húmedas).
 
 ## Estado actual del código
-- `src/App.jsx` es el **prototipo monolítico** (JS, estado en memoria, datos demo). Se migra de forma incremental a TypeScript y a módulos (`src/domain`, `src/repositories`, `src/features/*`).
-- `tsconfig.json` tiene `allowJs` para convivir durante la migración.
-- Comandos: `npm run dev`, `npm run build` (incluye `tsc -b`), `npm run preview`.
+- `src/App.jsx`: **prototipo monolítico** (JS, estado propio en memoria). Aún NO usa el repositorio; se irá migrando pantalla a pantalla a TypeScript sobre `Repository`.
+- `src/domain/`: tipos y lógica pura (cobro, propinas, fichajes, KDS, plano). Sin dependencias de UI ni backend. Importes en céntimos.
+- `src/repositories/Repository.ts`: interfaz común, ligada a un `restaurantId`.
+  - `demo/DemoMemoryRepository.ts` + `demo/seed.ts` (Bar La Esquina).
+  - `supabase/SupabaseRepository.ts` (+ `mappers.ts`, `session.ts` para Auth/vinculación).
+  - Cualquier operación nueva se añade a la interfaz y a **ambas** implementaciones, con test.
+- `supabase/migrations/`: esquema, RLS y RPC. Operaciones sensibles (PIN, cobro, cierre de turno, fichaje, vinculación) **solo** por RPC `security definer`.
+- `supabase/tests/`: test de RLS/RPC contra Postgres local con stub de Supabase (`npm run test:db`).
+
+## Comandos
+- `npm run dev` · `npm run build` (incluye `tsc -b`) · `npm test` (vitest) · `npm run test:db` (requiere Postgres local, vars `PG*`).
+- Supabase: `.env` con `VITE_SUPABASE_URL` y `VITE_SUPABASE_PUBLISHABLE_KEY` (ver `.env.example`). Nunca la `service_role` en el cliente.

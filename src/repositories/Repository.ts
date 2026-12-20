@@ -1,0 +1,146 @@
+import type {
+  BoundDevice,
+  CashSummary,
+  ClockAction,
+  Cents,
+  CreatedDeviceLink,
+  DeviceLink,
+  DeviceRole,
+  FloorElement,
+  Id,
+  IsoDateTime,
+  MenuItem,
+  PayMethod,
+  Payment,
+  Restaurant,
+  RestaurantSettings,
+  Shift,
+  ShiftClosure,
+  Staff,
+  StaffRole,
+  TableGroup,
+  TableStatus,
+  Ticket,
+  TimeEntry,
+  TipSplitMode,
+  Zone,
+} from "../domain/types";
+
+/**
+ * Contrato único de acceso a datos. La UI solo habla con esta interfaz, así
+ * que cualquier pantalla funciona igual en demo (memoria) y en producción
+ * (Supabase).
+ *
+ * Cada instancia está ligada a UN local (`restaurantId`): todas las
+ * operaciones quedan acotadas a él, sin posibilidad de mezclar datos entre
+ * locales desde la UI.
+ */
+export interface Repository {
+  readonly kind: "demo" | "supabase";
+  readonly restaurantId: Id;
+
+  // Local
+  getRestaurant(): Promise<Restaurant>;
+  updateSettings(patch: Partial<RestaurantSettings>): Promise<Restaurant>;
+
+  // Plano
+  listZones(): Promise<Zone[]>;
+  listFloorElements(zoneId?: Id): Promise<FloorElement[]>;
+  /** Guarda el plano completo de una zona (alta, cambios y bajas). Rechaza borrar mesas con comanda abierta. */
+  saveFloorLayout(zoneId: Id, elements: FloorElement[]): Promise<FloorElement[]>;
+  setTableStatus(tableId: Id, status: TableStatus): Promise<void>;
+  /** Rechaza el borrado si la mesa tiene comanda abierta. */
+  deleteFloorElement(elementId: Id): Promise<void>;
+  listTableGroups(): Promise<TableGroup[]>;
+  createTableGroup(memberIds: Id[]): Promise<TableGroup>;
+  dissolveTableGroup(groupId: Id): Promise<void>;
+
+  // Carta y comandas
+  listMenuItems(): Promise<MenuItem[]>;
+  listOpenTickets(): Promise<Ticket[]>;
+  getOpenTicket(tableId: Id): Promise<Ticket | null>;
+  /** Añade una unidad del producto como borrador (agrupa con un borrador igual). Marca la mesa como ocupada. */
+  addLine(tableId: Id, menuItemId: Id, opts?: { note?: string; staffId?: Id }): Promise<Ticket>;
+  /** Cambia la cantidad de una línea en borrador; qty 0 la elimina. */
+  setDraftLineQty(lineId: Id, qty: number): Promise<Ticket>;
+  /** Envía los borradores de la mesa a barra/cocina. */
+  sendDraftLines(tableId: Id): Promise<Ticket>;
+  markLineReady(lineId: Id): Promise<void>;
+  reopenLine(lineId: Id): Promise<void>;
+
+  // Caja
+  getCurrentShift(): Promise<Shift>;
+  listShiftPayments(shiftId?: Id): Promise<Payment[]>;
+  getCashSummary(shiftId?: Id): Promise<CashSummary>;
+  /** Cobro atómico: registra el pago, cierra la comanda, deshace uniones y deja la mesa "por limpiar". */
+  checkoutTable(input: CheckoutInput): Promise<Payment>;
+  /** Calcula el reparto de propinas con las horas fichadas en el turno actual (vista previa, no guarda nada). */
+  previewTipDistribution(mode: TipSplitMode): Promise<ShiftClosure>;
+  /** Cierra el turno, guarda el reparto de propinas y abre uno nuevo. Solo gerente. */
+  closeShift(mode: TipSplitMode): Promise<ShiftClosure>;
+
+  // Equipo y fichajes
+  listStaff(): Promise<Staff[]>;
+  /** Comprueba un PIN. En producción se valida en servidor contra un hash; nunca se descarga el PIN. */
+  verifyPin(pin: string): Promise<Staff | null>;
+  upsertStaff(input: StaffInput): Promise<Staff>;
+  setStaffPin(staffId: Id, pin: string): Promise<void>;
+  clock(staffId: Id, action: ClockAction): Promise<TimeEntry>;
+  listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]>;
+
+  // Dispositivos
+  listDevices(): Promise<BoundDevice[]>;
+  revokeDevice(deviceId: Id): Promise<void>;
+  listDeviceLinks(): Promise<DeviceLink[]>;
+  createDeviceLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink>;
+  revokeDeviceLink(linkId: Id): Promise<void>;
+
+  /** Notifica cambios (Realtime en Supabase, eventos locales en demo). Devuelve la función para darse de baja. */
+  subscribe(listener: ChangeListener): () => void;
+}
+
+export interface CheckoutInput {
+  tableId: Id;
+  method: PayMethod;
+  tipCents: Cents;
+  /** Solo en pago mixto. */
+  cardCents?: Cents;
+  /** Efectivo entregado (para validar que el cobro está saldado). */
+  cashGivenCents?: Cents;
+  staffId?: Id;
+}
+
+export interface StaffInput {
+  id?: Id;
+  fullName: string;
+  role: StaffRole;
+  weight?: number;
+  active?: boolean;
+}
+
+export type ChangedEntity =
+  | "restaurant"
+  | "floor"
+  | "groups"
+  | "tickets"
+  | "payments"
+  | "shift"
+  | "staff"
+  | "time_entries"
+  | "devices";
+
+export type ChangeListener = (entity: ChangedEntity) => void;
+
+export type RepositoryErrorCode = "not_found" | "forbidden" | "conflict" | "invalid" | "network";
+
+export class RepositoryError extends Error {
+  constructor(
+    public readonly code: RepositoryErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "RepositoryError";
+  }
+}
+
+export const isValidPin = (pin: string): boolean => /^\d{4}$/.test(pin);

@@ -1,0 +1,141 @@
+import type {
+  BoundDevice,
+  DeviceLink,
+  FloorElement,
+  MenuItem,
+  Payment,
+  Restaurant,
+  Shift,
+  Staff,
+  Ticket,
+  TimeEntry,
+  Zone,
+} from "../../domain/types";
+
+/** Estado completo del local demo "Bar La Esquina". */
+export interface DemoState {
+  restaurant: Restaurant;
+  zones: Zone[];
+  elements: FloorElement[];
+  groups: { id: string; memberIds: string[]; createdAt: string }[];
+  menu: MenuItem[];
+  tickets: Ticket[];
+  shift: Shift;
+  closedShifts: Shift[];
+  payments: Payment[];
+  tipAllocations: { shiftId: string; staffId: string; shareCents: number }[];
+  staff: Staff[];
+  /** Solo en demo: PINs de ejemplo en memoria. En producción se guardan hasheados en servidor. */
+  pins: Record<string, string>;
+  timeEntries: TimeEntry[];
+  devices: BoundDevice[];
+  deviceLinks: (DeviceLink & { token: string })[];
+}
+
+export const DEMO_RESTAURANT_ID = "demo-bar-la-esquina";
+
+const minutesAgo = (min: number, now: number) => new Date(now - min * 60_000).toISOString();
+
+export function createDemoState(now: number = Date.now()): DemoState {
+  const el = (e: Omit<FloorElement, "rotationDeg" | "status"> & Partial<Pick<FloorElement, "rotationDeg" | "status">>): FloorElement => ({
+    rotationDeg: 0,
+    status: "free",
+    ...e,
+  });
+
+  const shift: Shift = { id: "shift-demo-1", openedAt: minutesAgo(8 * 60, now), closedAt: null, tipSplitMode: null };
+
+  return {
+    restaurant: {
+      id: DEMO_RESTAURANT_ID,
+      name: "Bar La Esquina",
+      alertMinutes: 12,
+      hasKitchenDisplay: true,
+      tipSplitMode: "hours",
+    },
+    zones: [
+      { id: "salon", name: "Salón Interior", sortOrder: 0 },
+      { id: "terraza", name: "Terraza", sortOrder: 1 },
+    ],
+    elements: [
+      el({ id: "m1", zoneId: "salon", label: "M1", shape: "square", style: "standard", seats: 4, xPct: 8, yPct: 12, wPct: 16, hPct: 18, status: "occupied" }),
+      el({ id: "m2", zoneId: "salon", label: "M2", shape: "circle", style: "wood", seats: 4, xPct: 30, yPct: 12, wPct: 15, hPct: 19, status: "bill_requested" }),
+      el({ id: "m3", zoneId: "salon", label: "M3", shape: "square", style: "standard", seats: 2, xPct: 52, yPct: 12, wPct: 13, hPct: 17 }),
+      el({ id: "m4", zoneId: "salon", label: "M4", shape: "rect", style: "standard", seats: 6, xPct: 8, yPct: 44, wPct: 22, hPct: 17 }),
+      el({ id: "m5", zoneId: "salon", label: "M5", shape: "square", style: "contrast", seats: 4, xPct: 36, yPct: 44, wPct: 16, hPct: 18 }),
+      el({ id: "b1", zoneId: "salon", label: "Barra Principal", shape: "bar", style: "wood", seats: 5, xPct: 68, yPct: 16, wPct: 24, hPct: 11, rotationDeg: 90, status: "occupied" }),
+      el({ id: "c1", zoneId: "salon", label: "Columna", shape: "column", style: "contrast", seats: 0, xPct: 58, yPct: 50, wPct: 8, hPct: 11 }),
+      el({ id: "w1", zoneId: "salon", label: "Pared", shape: "wall", style: "standard", seats: 0, xPct: 8, yPct: 78, wPct: 56, hPct: 4 }),
+      el({ id: "t1", zoneId: "terraza", label: "T1", shape: "circle", style: "wood", seats: 4, xPct: 12, yPct: 18, wPct: 16, hPct: 20, status: "occupied" }),
+      el({ id: "t2", zoneId: "terraza", label: "T2", shape: "rect", style: "standard", seats: 6, xPct: 36, yPct: 18, wPct: 24, hPct: 18, status: "cleaning" }),
+      el({ id: "bt1", zoneId: "terraza", label: "Barra Terraza", shape: "bar", style: "wood", seats: 4, xPct: 14, yPct: 58, wPct: 34, hPct: 11 }),
+    ],
+    groups: [],
+    menu: [
+      { id: "d1", name: "Caña Estrella", category: "drinks", priceCents: 260, station: "bar", active: true, sortOrder: 0 },
+      { id: "d2", name: "Copa Rioja", category: "drinks", priceCents: 380, station: "bar", active: true, sortOrder: 1 },
+      { id: "d3", name: "Refresco", category: "drinks", priceCents: 280, station: "bar", active: true, sortOrder: 2 },
+      { id: "d4", name: "Café Solo", category: "drinks", priceCents: 160, station: "bar", active: true, sortOrder: 3 },
+      { id: "f1", name: "Patatas Bravas", category: "tapas", priceCents: 750, station: "kitchen", active: true, sortOrder: 0 },
+      { id: "f2", name: "Croquetas (6u)", category: "tapas", priceCents: 900, station: "kitchen", active: true, sortOrder: 1 },
+      { id: "f3", name: "Tortilla Española", category: "food", priceCents: 650, station: "kitchen", active: true, sortOrder: 0 },
+      { id: "f4", name: "Pulpo a la Gallega", category: "food", priceCents: 1650, station: "kitchen", active: true, sortOrder: 1 },
+    ],
+    tickets: [
+      {
+        id: "tk-m1", tableId: "m1", waiterStaffId: "s1", openedAt: minutesAgo(25, now), lastSentAt: minutesAgo(18, now),
+        lines: [
+          { id: "l1", menuItemId: "d1", name: "Caña Estrella", priceCents: 260, qty: 2, station: "bar", note: null, status: "sent", sentAt: minutesAgo(18, now), readyAt: null },
+          { id: "l2", menuItemId: "f1", name: "Patatas Bravas", priceCents: 750, qty: 1, station: "kitchen", note: null, status: "sent", sentAt: minutesAgo(18, now), readyAt: null },
+        ],
+      },
+      {
+        id: "tk-m2", tableId: "m2", waiterStaffId: "s1", openedAt: minutesAgo(40, now), lastSentAt: minutesAgo(9, now),
+        lines: [
+          { id: "l3", menuItemId: "d2", name: "Copa Rioja", priceCents: 380, qty: 3, station: "bar", note: null, status: "ready", sentAt: minutesAgo(9, now), readyAt: minutesAgo(2, now) },
+          { id: "l4", menuItemId: "f2", name: "Croquetas (6u)", priceCents: 900, qty: 1, station: "kitchen", note: null, status: "sent", sentAt: minutesAgo(9, now), readyAt: null },
+        ],
+      },
+      {
+        id: "tk-b1", tableId: "b1", waiterStaffId: "s3", openedAt: minutesAgo(20, now), lastSentAt: minutesAgo(14, now),
+        lines: [
+          { id: "l5", menuItemId: "d4", name: "Café Solo", priceCents: 160, qty: 2, station: "bar", note: null, status: "sent", sentAt: minutesAgo(14, now), readyAt: null },
+        ],
+      },
+      {
+        id: "tk-t1", tableId: "t1", waiterStaffId: "s3", openedAt: minutesAgo(10, now), lastSentAt: minutesAgo(5, now),
+        lines: [
+          { id: "l6", menuItemId: "f3", name: "Tortilla Española", priceCents: 650, qty: 1, station: "kitchen", note: "poco hecha", status: "sent", sentAt: minutesAgo(5, now), readyAt: null },
+        ],
+      },
+    ],
+    shift,
+    closedShifts: [],
+    payments: [
+      { id: "pay_1", shiftId: shift.id, ticketId: null, tableLabel: "M2", method: "card", subtotalCents: 2450, tipCents: 200, cardCents: 2650, cashCents: 0, totalCents: 2650, staffId: "s1", paidAt: minutesAgo(45, now) },
+      { id: "pay_2", shiftId: shift.id, ticketId: null, tableLabel: "T2", method: "cash", subtotalCents: 1800, tipCents: 100, cardCents: 0, cashCents: 1900, totalCents: 1900, staffId: "s3", paidAt: minutesAgo(25, now) },
+    ],
+    tipAllocations: [],
+    staff: [
+      { id: "s1", fullName: "Carlos (Sala)", role: "waiter", weight: 1, active: true },
+      { id: "s2", fullName: "Elena (Cocina)", role: "kitchen", weight: 1, active: true },
+      { id: "s3", fullName: "Marta (Barra)", role: "waiter", weight: 1, active: true },
+      { id: "s4", fullName: "Diego (Gerente)", role: "manager", weight: 1.1, active: true },
+    ],
+    pins: { s1: "1234", s2: "2345", s3: "3456", s4: "4567" },
+    timeEntries: [
+      { id: "te1", staffId: "s1", action: "in", at: minutesAgo(390, now), correctionReason: null },
+      { id: "te2", staffId: "s2", action: "in", at: minutesAgo(360, now), correctionReason: null },
+      { id: "te3", staffId: "s3", action: "in", at: minutesAgo(300, now), correctionReason: null },
+      { id: "te4", staffId: "s4", action: "in", at: minutesAgo(420, now), correctionReason: null },
+    ],
+    devices: [
+      { id: "dev_1", label: "Móvil Sala (Carlos)", role: "waiter", lastSeenAt: minutesAgo(0, now), batteryPct: 78, charging: false, revokedAt: null },
+      { id: "dev_2", label: "Tablet Cocina", role: "kitchen", lastSeenAt: minutesAgo(0, now), batteryPct: 92, charging: true, revokedAt: null },
+      { id: "dev_3", label: "Móvil Terraza", role: "waiter", lastSeenAt: minutesAgo(2, now), batteryPct: 19, charging: false, revokedAt: null },
+    ],
+    deviceLinks: [
+      { id: "qr_1", label: "Demo Sala", role: "waiter", token: "TF-DEMO-2026", expiresAt: new Date(now + 7 * 24 * 3_600_000).toISOString(), revokedAt: null, usedAt: null },
+    ],
+  };
+}

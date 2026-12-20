@@ -4,10 +4,33 @@ PWA para bares y restaurantes pequeños: plano de mesas, comandas, pantalla de c
 
 > Herramienta de operativa interna. Las pre-cuentas **no** son facturas fiscales (Veri*factu / TicketBAI).
 
+## Desarrollo
+
 ```bash
 npm install
-npm run dev      # desarrollo
-npm run build    # typecheck + build de producción
+cp .env.example .env   # rellena la URL y la clave publishable de Supabase
+npm run dev
+npm test               # tests de dominio y del repositorio demo
+npm run build          # typecheck + build de producción
+```
+
+## Supabase
+
+1. Aplica las migraciones de `supabase/migrations/` (SQL Editor del panel o `supabase db push`).
+2. Activa **Authentication → Providers → Anonymous sign-ins**: los móviles y tablets de sala/cocina se vinculan con una sesión anónima + QR.
+3. El gerente entra con email; `create_restaurant('Nombre')` crea el local y le hace `owner`.
+
+`npm run test:db` aplica las migraciones en un Postgres local con un stub de Supabase y comprueba RLS y RPC (aislamiento entre locales, permisos por rol, PIN, cobro, cierre de turno, vinculación).
+
+## Arquitectura
+
+```
+src/domain/          tipos + lógica pura (cobro, propinas, fichajes, KDS, plano)
+src/repositories/    interfaz Repository
+  demo/              DemoMemoryRepository (demo sin red)
+  supabase/          SupabaseRepository (producción, RLS + Realtime)
+supabase/migrations/ esquema, RLS y RPC
+src/App.jsx          prototipo de UI (en migración)
 ```
 
 Contexto completo del proyecto y reglas de trabajo: [`CLAUDE.md`](./CLAUDE.md).

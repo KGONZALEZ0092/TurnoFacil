@@ -1,0 +1,793 @@
+-- TurnoFácil · esquema inicial
+--
+-- Multi-tenant por restaurant_id con RLS en todas las tablas.
+-- Quién pertenece a un local:
+--   · Gerentes/propietarios: usuarios de Supabase Auth en `memberships`.
+--   · Móviles/tablets de sala y cocina: usuarios anónimos de Supabase Auth
+--     vinculados con un QR/enlace (`device_links` → `bound_devices`).
+-- Las operaciones sensibles (PIN, cobro, cierre de turno, fichajes,
+-- vinculación) solo se hacen mediante funciones RPC `security definer`.
+
+create extension if not exists pgcrypto with schema extensions;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Tablas
+-- ─────────────────────────────────────────────────────────────────────────────
+
+create table public.restaurants (
+  id uuid primary key default gen_random_uuid(),
+  name text not null check (length(btrim(name)) > 0),
+  alert_minutes integer not null default 12 check (alert_minutes between 1 and 240),
+  has_kitchen_display boolean not null default true,
+  tip_split_mode text not null default 'hours' check (tip_split_mode in ('hours', 'weight', 'equal')),
+  created_at timestamptz not null default now()
+);
+
+create table public.memberships (
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  user_id uuid not null references auth.users (id) on delete cascade,
+  role text not null check (role in ('owner', 'manager')),
+  created_at timestamptz not null default now(),
+  primary key (restaurant_id, user_id)
+);
+create index memberships_user_idx on public.memberships (user_id);
+
+create table public.bound_devices (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  auth_user_id uuid not null unique references auth.users (id) on delete cascade,
+  label text not null check (length(btrim(label)) > 0),
+  role text not null check (role in ('waiter', 'kitchen')),
+  created_at timestamptz not null default now(),
+  last_seen_at timestamptz,
+  battery_pct smallint check (battery_pct between 0 and 100),
+  charging boolean,
+  revoked_at timestamptz
+);
+create index bound_devices_restaurant_idx on public.bound_devices (restaurant_id);
+
+create table public.device_links (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  label text not null check (length(btrim(label)) > 0),
+  role text not null check (role in ('waiter', 'kitchen')),
+  token_hash text not null unique,
+  expires_at timestamptz not null,
+  revoked_at timestamptz,
+  used_at timestamptz,
+  created_by uuid references auth.users (id) on delete set null,
+  created_at timestamptz not null default now()
+);
+create index device_links_restaurant_idx on public.device_links (restaurant_id);
+
+create table public.zones (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  name text not null check (length(btrim(name)) > 0),
+  sort_order integer not null default 0,
+  unique (restaurant_id, id)
+);
+
+create table public.floor_elements (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  zone_id uuid not null,
+  label text not null check (length(btrim(label)) > 0),
+  shape text not null check (shape in ('square', 'rect', 'circle', 'bar', 'wall', 'column')),
+  style text not null default 'standard' check (style in ('standard', 'wood', 'contrast')),
+  seats smallint not null default 0 check (seats between 0 and 20),
+  x_pct numeric(5, 2) not null check (x_pct between 0 and 100),
+  y_pct numeric(5, 2) not null check (y_pct between 0 and 100),
+  w_pct numeric(5, 2) not null check (w_pct > 0 and w_pct <= 100),
+  h_pct numeric(5, 2) not null check (h_pct > 0 and h_pct <= 100),
+  rotation_deg numeric(5, 2) not null default 0 check (rotation_deg >= 0 and rotation_deg < 360),
+  status text not null default 'free' check (status in ('free', 'occupied', 'bill_requested', 'cleaning')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (restaurant_id, id),
+  foreign key (restaurant_id, zone_id) references public.zones (restaurant_id, id) on delete cascade
+);
+create index floor_elements_zone_idx on public.floor_elements (restaurant_id, zone_id);
+
+create table public.table_groups (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  member_ids uuid[] not null check (cardinality(member_ids) >= 2),
+  created_at timestamptz not null default now()
+);
+create index table_groups_restaurant_idx on public.table_groups (restaurant_id);
+
+create table public.menu_items (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  name text not null check (length(btrim(name)) > 0),
+  category text not null check (category in ('drinks', 'tapas', 'food')),
+  price_cents integer not null check (price_cents >= 0),
+  station text not null check (station in ('bar', 'kitchen')),
+  active boolean not null default true,
+  sort_order integer not null default 0,
+  unique (restaurant_id, id)
+);
+
+create table public.staff (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  full_name text not null check (length(btrim(full_name)) > 0),
+  role text not null check (role in ('owner', 'manager', 'waiter', 'kitchen')),
+  -- bcrypt (pgcrypto). Nunca se expone a los clientes: ver permisos por columna más abajo.
+  pin_hash text,
+  weight numeric(4, 2) not null default 1 check (weight >= 0),
+  active boolean not null default true,
+  created_at timestamptz not null default now(),
+  unique (restaurant_id, id)
+);
+
+create table public.tickets (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  -- null si la mesa se borró del plano (el histórico se conserva).
+  table_id uuid,
+  waiter_staff_id uuid,
+  status text not null default 'open' check (status in ('open', 'closed')),
+  opened_at timestamptz not null default now(),
+  last_sent_at timestamptz,
+  closed_at timestamptz,
+  unique (restaurant_id, id),
+  foreign key (restaurant_id, table_id) references public.floor_elements (restaurant_id, id) on delete set null (table_id),
+  foreign key (restaurant_id, waiter_staff_id) references public.staff (restaurant_id, id)
+);
+-- Una sola comanda abierta por mesa.
+create unique index tickets_one_open_per_table on public.tickets (table_id) where status = 'open';
+create index tickets_restaurant_open_idx on public.tickets (restaurant_id) where status = 'open';
+
+create table public.ticket_lines (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  ticket_id uuid not null,
+  menu_item_id uuid,
+  name text not null,
+  price_cents integer not null check (price_cents >= 0),
+  qty integer not null check (qty > 0),
+  station text not null check (station in ('bar', 'kitchen')),
+  note text,
+  status text not null default 'draft' check (status in ('draft', 'sent', 'ready')),
+  sent_at timestamptz,
+  ready_at timestamptz,
+  created_at timestamptz not null default now(),
+  foreign key (restaurant_id, ticket_id) references public.tickets (restaurant_id, id) on delete cascade,
+  foreign key (restaurant_id, menu_item_id) references public.menu_items (restaurant_id, id)
+);
+create index ticket_lines_ticket_idx on public.ticket_lines (ticket_id);
+
+create table public.shifts (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  opened_at timestamptz not null default now(),
+  closed_at timestamptz,
+  tip_split_mode text check (tip_split_mode in ('hours', 'weight', 'equal')),
+  closed_by uuid references auth.users (id) on delete set null,
+  unique (restaurant_id, id)
+);
+-- Un solo turno abierto por local.
+create unique index shifts_one_open_per_restaurant on public.shifts (restaurant_id) where closed_at is null;
+
+create table public.payments (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  shift_id uuid not null,
+  ticket_id uuid,
+  table_label text not null,
+  method text not null check (method in ('card', 'cash', 'mixed')),
+  subtotal_cents integer not null check (subtotal_cents >= 0),
+  tip_cents integer not null default 0 check (tip_cents >= 0),
+  card_cents integer not null default 0 check (card_cents >= 0),
+  cash_cents integer not null default 0 check (cash_cents >= 0),
+  total_cents integer not null check (total_cents >= 0),
+  staff_id uuid,
+  paid_at timestamptz not null default now(),
+  check (total_cents = subtotal_cents + tip_cents),
+  check (card_cents + cash_cents = total_cents),
+  foreign key (restaurant_id, shift_id) references public.shifts (restaurant_id, id),
+  foreign key (restaurant_id, ticket_id) references public.tickets (restaurant_id, id),
+  foreign key (restaurant_id, staff_id) references public.staff (restaurant_id, id)
+);
+create index payments_shift_idx on public.payments (restaurant_id, shift_id);
+
+create table public.tip_allocations (
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  shift_id uuid not null,
+  staff_id uuid not null,
+  share_cents integer not null check (share_cents >= 0),
+  primary key (shift_id, staff_id),
+  foreign key (restaurant_id, shift_id) references public.shifts (restaurant_id, id),
+  foreign key (restaurant_id, staff_id) references public.staff (restaurant_id, id)
+);
+
+create table public.time_entries (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  staff_id uuid not null,
+  action text not null check (action in ('in', 'pause', 'resume', 'out')),
+  at timestamptz not null default now(),
+  correction_reason text,
+  corrected_by uuid references auth.users (id) on delete set null,
+  created_at timestamptz not null default now(),
+  foreign key (restaurant_id, staff_id) references public.staff (restaurant_id, id)
+);
+create index time_entries_staff_at_idx on public.time_entries (restaurant_id, staff_id, at);
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Funciones de autorización (security definer para no recursar en RLS)
+-- ─────────────────────────────────────────────────────────────────────────────
+
+-- Rol del usuario actual en un local: owner | manager | waiter | kitchen | null.
+create function public.tf_role(p_restaurant_id uuid)
+returns text
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select coalesce(
+    (select m.role from public.memberships m
+      where m.restaurant_id = p_restaurant_id and m.user_id = auth.uid()),
+    (select d.role from public.bound_devices d
+      where d.restaurant_id = p_restaurant_id and d.auth_user_id = auth.uid() and d.revoked_at is null)
+  );
+$$;
+
+create function public.tf_is_member(p_restaurant_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$ select public.tf_role(p_restaurant_id) is not null; $$;
+
+create function public.tf_is_manager(p_restaurant_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$ select coalesce(public.tf_role(p_restaurant_id) in ('owner', 'manager'), false); $$;
+
+-- Locales a los que tiene acceso el usuario actual (para el selector de local).
+create function public.tf_my_restaurants()
+returns table (restaurant_id uuid, role text)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select m.restaurant_id, m.role from public.memberships m where m.user_id = auth.uid()
+  union all
+  select d.restaurant_id, d.role from public.bound_devices d
+   where d.auth_user_id = auth.uid() and d.revoked_at is null;
+$$;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Triggers de integridad
+-- ─────────────────────────────────────────────────────────────────────────────
+
+-- En sala solo se puede cambiar el estado de la mesa; el resto del plano es del gerente.
+create function public.tf_floor_elements_guard()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if not public.tf_is_manager(new.restaurant_id) then
+    if (new.restaurant_id, new.zone_id, new.label, new.shape, new.style, new.seats,
+        new.x_pct, new.y_pct, new.w_pct, new.h_pct, new.rotation_deg)
+       is distinct from
+       (old.restaurant_id, old.zone_id, old.label, old.shape, old.style, old.seats,
+        old.x_pct, old.y_pct, old.w_pct, old.h_pct, old.rotation_deg) then
+      raise exception 'Solo el gerente puede editar el plano' using errcode = '42501';
+    end if;
+  end if;
+  new.updated_at := now();
+  return new;
+end;
+$$;
+
+create trigger floor_elements_guard
+  before update on public.floor_elements
+  for each row execute function public.tf_floor_elements_guard();
+
+-- No se pueden borrar mesas con comanda abierta.
+create function public.tf_floor_elements_no_delete_open()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if exists (
+    select 1 from public.tickets t
+      join public.ticket_lines l on l.ticket_id = t.id
+     where t.table_id = old.id and t.status = 'open'
+  ) then
+    raise exception '% tiene una comanda abierta: cóbrala antes de borrarla', old.label using errcode = 'P0001';
+  end if;
+  -- Las comandas vacías y las uniones de mesas no deben impedir el borrado.
+  delete from public.tickets t where t.table_id = old.id and t.status = 'open';
+  update public.table_groups g set member_ids = array_remove(g.member_ids, old.id)
+   where old.id = any (g.member_ids);
+  delete from public.table_groups g where cardinality(g.member_ids) < 2;
+  return old;
+end;
+$$;
+
+create trigger floor_elements_no_delete_open
+  before delete on public.floor_elements
+  for each row execute function public.tf_floor_elements_no_delete_open();
+
+-- Las líneas ya enviadas solo cambian de estado (sent ⇄ ready), no de producto, precio ni cantidad.
+create function public.tf_ticket_lines_guard()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if tg_op = 'DELETE' then
+    if old.status <> 'draft' and not public.tf_is_manager(old.restaurant_id) then
+      raise exception 'Solo el gerente puede anular líneas ya enviadas' using errcode = '42501';
+    end if;
+    return old;
+  end if;
+  if old.status <> 'draft'
+     and (new.name, new.price_cents, new.qty, new.menu_item_id, new.ticket_id, new.restaurant_id)
+         is distinct from (old.name, old.price_cents, old.qty, old.menu_item_id, old.ticket_id, old.restaurant_id)
+     and not public.tf_is_manager(old.restaurant_id) then
+    raise exception 'La línea ya se envió a barra/cocina' using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+
+create trigger ticket_lines_guard
+  before update or delete on public.ticket_lines
+  for each row execute function public.tf_ticket_lines_guard();
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- RLS
+-- ─────────────────────────────────────────────────────────────────────────────
+
+alter table public.restaurants enable row level security;
+alter table public.memberships enable row level security;
+alter table public.bound_devices enable row level security;
+alter table public.device_links enable row level security;
+alter table public.zones enable row level security;
+alter table public.floor_elements enable row level security;
+alter table public.table_groups enable row level security;
+alter table public.menu_items enable row level security;
+alter table public.staff enable row level security;
+alter table public.tickets enable row level security;
+alter table public.ticket_lines enable row level security;
+alter table public.shifts enable row level security;
+alter table public.payments enable row level security;
+alter table public.tip_allocations enable row level security;
+alter table public.time_entries enable row level security;
+
+-- restaurants
+create policy restaurants_select on public.restaurants for select to authenticated
+  using (public.tf_is_member(id));
+create policy restaurants_update on public.restaurants for update to authenticated
+  using (public.tf_is_manager(id)) with check (public.tf_is_manager(id));
+
+-- memberships (altas solo vía RPC create_restaurant o por el service role)
+create policy memberships_select on public.memberships for select to authenticated
+  using (user_id = auth.uid() or public.tf_is_manager(restaurant_id));
+
+-- dispositivos (altas solo vía RPC redeem_device_link / create_device_link)
+create policy bound_devices_select on public.bound_devices for select to authenticated
+  using (public.tf_is_manager(restaurant_id) or auth_user_id = auth.uid());
+create policy bound_devices_update on public.bound_devices for update to authenticated
+  using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
+create policy device_links_select on public.device_links for select to authenticated
+  using (public.tf_is_manager(restaurant_id));
+create policy device_links_update on public.device_links for update to authenticated
+  using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
+
+-- zonas y carta: lectura para todo el equipo, escritura del gerente
+create policy zones_select on public.zones for select to authenticated using (public.tf_is_member(restaurant_id));
+create policy zones_write on public.zones for all to authenticated
+  using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
+create policy menu_items_select on public.menu_items for select to authenticated using (public.tf_is_member(restaurant_id));
+create policy menu_items_write on public.menu_items for all to authenticated
+  using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
+
+-- plano: todo el equipo lee y cambia estados (el trigger limita qué columnas); alta/baja solo gerente
+create policy floor_elements_select on public.floor_elements for select to authenticated using (public.tf_is_member(restaurant_id));
+create policy floor_elements_update on public.floor_elements for update to authenticated
+  using (public.tf_is_member(restaurant_id)) with check (public.tf_is_member(restaurant_id));
+create policy floor_elements_insert on public.floor_elements for insert to authenticated
+  with check (public.tf_is_manager(restaurant_id));
+create policy floor_elements_delete on public.floor_elements for delete to authenticated
+  using (public.tf_is_manager(restaurant_id));
+
+-- uniones de mesas, comandas y líneas: todo el equipo
+create policy table_groups_all on public.table_groups for all to authenticated
+  using (public.tf_is_member(restaurant_id)) with check (public.tf_is_member(restaurant_id));
+create policy tickets_select on public.tickets for select to authenticated using (public.tf_is_member(restaurant_id));
+create policy tickets_insert on public.tickets for insert to authenticated
+  with check (public.tf_is_member(restaurant_id) and status = 'open');
+create policy tickets_update on public.tickets for update to authenticated
+  using (public.tf_is_member(restaurant_id) and status = 'open')
+  with check (public.tf_is_member(restaurant_id) and status = 'open'); -- el cierre se hace en checkout_table
+create policy ticket_lines_all on public.ticket_lines for all to authenticated
+  using (public.tf_is_member(restaurant_id)) with check (public.tf_is_member(restaurant_id));
+
+-- equipo: lectura para todos (sin pin_hash), escritura del gerente
+create policy staff_select on public.staff for select to authenticated using (public.tf_is_member(restaurant_id));
+create policy staff_write on public.staff for all to authenticated
+  using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
+
+-- caja y fichajes: solo lectura directa; las escrituras van por RPC
+create policy shifts_select on public.shifts for select to authenticated using (public.tf_is_member(restaurant_id));
+create policy payments_select on public.payments for select to authenticated using (public.tf_is_member(restaurant_id));
+create policy tip_allocations_select on public.tip_allocations for select to authenticated using (public.tf_is_member(restaurant_id));
+create policy time_entries_select on public.time_entries for select to authenticated using (public.tf_is_member(restaurant_id));
+
+-- Permisos de tabla: nada para anon; staff sin la columna pin_hash.
+revoke all on all tables in schema public from anon;
+revoke select, insert, update on public.staff from authenticated;
+grant select (id, restaurant_id, full_name, role, weight, active, created_at) on public.staff to authenticated;
+grant insert (restaurant_id, full_name, role, weight, active) on public.staff to authenticated;
+grant update (full_name, role, weight, active) on public.staff to authenticated;
+revoke select on public.device_links from authenticated;
+grant select (id, restaurant_id, label, role, expires_at, revoked_at, used_at, created_by, created_at) on public.device_links to authenticated;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- RPC
+-- ─────────────────────────────────────────────────────────────────────────────
+
+-- Alta de un local: quien lo crea queda como owner, con zona y turno iniciales.
+create function public.create_restaurant(p_name text)
+returns uuid
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_id uuid;
+begin
+  if auth.uid() is null or coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false) then
+    raise exception 'Necesitas una cuenta de gerente para crear un local' using errcode = '42501';
+  end if;
+  insert into public.restaurants (name) values (p_name) returning id into v_id;
+  insert into public.memberships (restaurant_id, user_id, role) values (v_id, auth.uid(), 'owner');
+  insert into public.zones (restaurant_id, name, sort_order) values (v_id, 'Salón Interior', 0);
+  insert into public.shifts (restaurant_id) values (v_id);
+  return v_id;
+end;
+$$;
+
+-- Identificación por PIN: compara contra el hash en servidor y devuelve el empleado.
+create function public.verify_staff_pin(p_restaurant_id uuid, p_pin text)
+returns table (id uuid, full_name text, role text, weight numeric, active boolean)
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+begin
+  if not public.tf_is_member(p_restaurant_id) then
+    raise exception 'Sin acceso a este local' using errcode = '42501';
+  end if;
+  if p_pin !~ '^\d{4}$' then
+    return;
+  end if;
+  return query
+    select s.id, s.full_name, s.role, s.weight, s.active
+      from public.staff s
+     where s.restaurant_id = p_restaurant_id
+       and s.active
+       and s.pin_hash is not null
+       and s.pin_hash = extensions.crypt(p_pin, s.pin_hash)
+     limit 1;
+end;
+$$;
+
+create function public.set_staff_pin(p_staff_id uuid, p_pin text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_restaurant_id uuid;
+begin
+  select restaurant_id into v_restaurant_id from public.staff where id = p_staff_id;
+  if v_restaurant_id is null or not public.tf_is_manager(v_restaurant_id) then
+    raise exception 'Solo el gerente puede cambiar PINs' using errcode = '42501';
+  end if;
+  if p_pin !~ '^\d{4}$' then
+    raise exception 'El PIN debe tener 4 dígitos' using errcode = '22023';
+  end if;
+  if exists (
+    select 1 from public.staff s
+     where s.restaurant_id = v_restaurant_id and s.id <> p_staff_id and s.active
+       and s.pin_hash is not null and s.pin_hash = extensions.crypt(p_pin, s.pin_hash)
+  ) then
+    raise exception 'Ese PIN ya lo usa otra persona del equipo' using errcode = '23505';
+  end if;
+  update public.staff set pin_hash = extensions.crypt(p_pin, extensions.gen_salt('bf', 8)) where id = p_staff_id;
+end;
+$$;
+
+-- Fichaje con validación de la secuencia (entrada → pausa/reanudar → salida).
+create function public.clock_staff(p_staff_id uuid, p_action text)
+returns public.time_entries
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_restaurant_id uuid;
+  v_last text;
+  v_entry public.time_entries;
+begin
+  select restaurant_id into v_restaurant_id from public.staff where id = p_staff_id and active;
+  if v_restaurant_id is null or not public.tf_is_member(v_restaurant_id) then
+    raise exception 'Empleado no encontrado' using errcode = 'P0002';
+  end if;
+  select action into v_last from public.time_entries
+   where staff_id = p_staff_id order by at desc, created_at desc limit 1;
+  v_last := coalesce(v_last, 'out');
+  if not (
+       (v_last = 'out' and p_action = 'in')
+    or (v_last in ('in', 'resume') and p_action in ('pause', 'out'))
+    or (v_last = 'pause' and p_action in ('resume', 'out'))
+  ) then
+    raise exception 'No se puede fichar "%" después de "%"', p_action, v_last using errcode = 'P0001';
+  end if;
+  insert into public.time_entries (restaurant_id, staff_id, action)
+  values (v_restaurant_id, p_staff_id, p_action)
+  returning * into v_entry;
+  return v_entry;
+end;
+$$;
+
+-- Cobro atómico: pago + cierre de comanda + deshacer unión + mesa "por limpiar".
+create function public.checkout_table(
+  p_table_id uuid,
+  p_method text,
+  p_tip_cents integer,
+  p_card_cents integer,
+  p_cash_cents integer,
+  p_staff_id uuid default null
+)
+returns public.payments
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_table public.floor_elements;
+  v_ticket public.tickets;
+  v_shift_id uuid;
+  v_subtotal integer;
+  v_has_kds boolean;
+  v_payment public.payments;
+begin
+  select * into v_table from public.floor_elements where id = p_table_id;
+  if v_table.id is null or not public.tf_is_member(v_table.restaurant_id) then
+    raise exception 'Mesa no encontrada' using errcode = 'P0002';
+  end if;
+
+  select * into v_ticket from public.tickets
+   where table_id = p_table_id and status = 'open' for update;
+  if v_ticket.id is null then
+    raise exception 'La mesa no tiene nada que cobrar' using errcode = 'P0001';
+  end if;
+
+  select has_kitchen_display into v_has_kds from public.restaurants where id = v_table.restaurant_id;
+  if v_has_kds and exists (select 1 from public.ticket_lines where ticket_id = v_ticket.id and status = 'draft') then
+    raise exception 'Hay productos sin enviar: envíalos o elimínalos antes de cobrar' using errcode = 'P0001';
+  end if;
+
+  select coalesce(sum(price_cents * qty), 0) into v_subtotal from public.ticket_lines where ticket_id = v_ticket.id;
+  if v_subtotal <= 0 then
+    raise exception 'La mesa no tiene nada que cobrar' using errcode = 'P0001';
+  end if;
+
+  if p_tip_cents < 0 or p_card_cents < 0 or p_cash_cents < 0
+     or p_card_cents + p_cash_cents <> v_subtotal + p_tip_cents
+     or (p_method = 'card' and p_cash_cents <> 0)
+     or (p_method = 'cash' and p_card_cents <> 0)
+     or p_method not in ('card', 'cash', 'mixed') then
+    raise exception 'El cobro no cuadra con el total de la mesa' using errcode = '22023';
+  end if;
+
+  select id into v_shift_id from public.shifts
+   where restaurant_id = v_table.restaurant_id and closed_at is null;
+  if v_shift_id is null then
+    insert into public.shifts (restaurant_id) values (v_table.restaurant_id) returning id into v_shift_id;
+  end if;
+
+  insert into public.payments (
+    restaurant_id, shift_id, ticket_id, table_label, method,
+    subtotal_cents, tip_cents, card_cents, cash_cents, total_cents, staff_id
+  ) values (
+    v_table.restaurant_id, v_shift_id, v_ticket.id, v_table.label, p_method,
+    v_subtotal, p_tip_cents, p_card_cents, p_cash_cents, v_subtotal + p_tip_cents,
+    coalesce(p_staff_id, v_ticket.waiter_staff_id)
+  ) returning * into v_payment;
+
+  update public.tickets set status = 'closed', closed_at = now() where id = v_ticket.id;
+  delete from public.table_groups where restaurant_id = v_table.restaurant_id and p_table_id = any (member_ids);
+  update public.floor_elements set status = 'cleaning' where id = p_table_id;
+
+  return v_payment;
+end;
+$$;
+
+-- Cierre de turno: guarda el reparto de propinas (calculado en cliente con la
+-- misma lógica de dominio), comprueba que cuadra al céntimo y abre turno nuevo.
+create function public.close_shift(p_restaurant_id uuid, p_mode text, p_allocations jsonb)
+returns public.shifts
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_shift public.shifts;
+  v_tips integer;
+  v_alloc_sum integer;
+begin
+  if not public.tf_is_manager(p_restaurant_id) then
+    raise exception 'Solo el gerente puede cerrar el turno' using errcode = '42501';
+  end if;
+  if p_mode not in ('hours', 'weight', 'equal') then
+    raise exception 'Modo de reparto no válido' using errcode = '22023';
+  end if;
+
+  select * into v_shift from public.shifts
+   where restaurant_id = p_restaurant_id and closed_at is null for update;
+  if v_shift.id is null then
+    raise exception 'No hay turno abierto' using errcode = 'P0002';
+  end if;
+
+  select coalesce(sum(tip_cents), 0) into v_tips from public.payments where shift_id = v_shift.id;
+  select coalesce(sum((a ->> 'shareCents')::integer), 0) into v_alloc_sum
+    from jsonb_array_elements(coalesce(p_allocations, '[]'::jsonb)) a;
+  if v_alloc_sum <> v_tips then
+    raise exception 'El reparto (% cts) no coincide con las propinas del turno (% cts)', v_alloc_sum, v_tips
+      using errcode = '22023';
+  end if;
+
+  insert into public.tip_allocations (restaurant_id, shift_id, staff_id, share_cents)
+  select p_restaurant_id, v_shift.id, (a ->> 'staffId')::uuid, (a ->> 'shareCents')::integer
+    from jsonb_array_elements(coalesce(p_allocations, '[]'::jsonb)) a
+   where (a ->> 'shareCents')::integer > 0;
+
+  update public.shifts
+     set closed_at = now(), tip_split_mode = p_mode, closed_by = auth.uid()
+   where id = v_shift.id
+  returning * into v_shift;
+
+  insert into public.shifts (restaurant_id, opened_at) values (p_restaurant_id, v_shift.closed_at);
+  return v_shift;
+end;
+$$;
+
+-- Turno abierto del local (lo crea si no existe).
+create function public.current_shift(p_restaurant_id uuid)
+returns public.shifts
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_shift public.shifts;
+begin
+  if not public.tf_is_member(p_restaurant_id) then
+    raise exception 'Sin acceso a este local' using errcode = '42501';
+  end if;
+  select * into v_shift from public.shifts where restaurant_id = p_restaurant_id and closed_at is null;
+  if v_shift.id is null then
+    insert into public.shifts (restaurant_id) values (p_restaurant_id)
+    on conflict do nothing;
+    select * into v_shift from public.shifts where restaurant_id = p_restaurant_id and closed_at is null;
+  end if;
+  return v_shift;
+end;
+$$;
+
+-- El gerente genera un enlace/QR de vinculación. El token solo se devuelve aquí; en BD queda su hash.
+create function public.create_device_link(p_restaurant_id uuid, p_role text, p_label text, p_ttl_minutes integer)
+returns table (id uuid, token text, expires_at timestamptz)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_token text := encode(extensions.gen_random_bytes(18), 'hex');
+begin
+  if not public.tf_is_manager(p_restaurant_id) then
+    raise exception 'Solo el gerente puede crear enlaces de vinculación' using errcode = '42501';
+  end if;
+  if p_ttl_minutes is null or p_ttl_minutes < 1 or p_ttl_minutes > 60 * 24 * 30 then
+    raise exception 'Caducidad no válida (1 minuto – 30 días)' using errcode = '22023';
+  end if;
+  return query
+    insert into public.device_links (restaurant_id, role, label, token_hash, expires_at, created_by)
+    values (p_restaurant_id, p_role, p_label, encode(extensions.digest(v_token, 'sha256'), 'hex'),
+            now() + make_interval(mins => p_ttl_minutes), auth.uid())
+    returning device_links.id, v_token, device_links.expires_at;
+end;
+$$;
+
+-- El dispositivo (sesión anónima de Supabase Auth) canjea el token y queda vinculado al local.
+create function public.redeem_device_link(p_token text, p_label text default null)
+returns public.bound_devices
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_link public.device_links;
+  v_device public.bound_devices;
+begin
+  if auth.uid() is null then
+    raise exception 'Inicia sesión en el dispositivo antes de vincularlo' using errcode = '42501';
+  end if;
+  select * into v_link from public.device_links
+   where token_hash = encode(extensions.digest(p_token, 'sha256'), 'hex')
+   for update;
+  if v_link.id is null or v_link.revoked_at is not null or v_link.expires_at <= now() then
+    raise exception 'Enlace no válido, caducado o revocado' using errcode = '42501';
+  end if;
+  if exists (select 1 from public.memberships where user_id = auth.uid()) then
+    raise exception 'Esta sesión es de un gerente: usa un dispositivo sin sesión iniciada' using errcode = '42501';
+  end if;
+
+  insert into public.bound_devices (restaurant_id, auth_user_id, label, role, last_seen_at)
+  values (v_link.restaurant_id, auth.uid(), coalesce(nullif(btrim(p_label), ''), v_link.label), v_link.role, now())
+  on conflict (auth_user_id) do update
+    set restaurant_id = excluded.restaurant_id,
+        label = excluded.label,
+        role = excluded.role,
+        revoked_at = null,
+        last_seen_at = now()
+  returning * into v_device;
+
+  update public.device_links set used_at = now() where id = v_link.id;
+  return v_device;
+end;
+$$;
+
+-- Latido del dispositivo (última conexión y batería para el panel del gerente).
+create function public.device_heartbeat(p_battery_pct smallint default null, p_charging boolean default null)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  update public.bound_devices
+     set last_seen_at = now(),
+         battery_pct = coalesce(p_battery_pct, battery_pct),
+         charging = coalesce(p_charging, charging)
+   where auth_user_id = auth.uid() and revoked_at is null;
+$$;
+
+-- Ninguna RPC es para usuarios sin sesión.
+revoke execute on all functions in schema public from public, anon;
+grant execute on all functions in schema public to authenticated;
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Realtime
+-- ─────────────────────────────────────────────────────────────────────────────
+
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    alter publication supabase_realtime add table
+      public.restaurants, public.floor_elements, public.table_groups,
+      public.tickets, public.ticket_lines, public.payments, public.shifts,
+      public.staff, public.time_entries, public.bound_devices;
+  end if;
+end;
+$$;

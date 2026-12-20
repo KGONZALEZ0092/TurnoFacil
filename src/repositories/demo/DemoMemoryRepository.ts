@@ -1,0 +1,492 @@
+import { computeSettlement, linesSubtotal, summarizePayments } from "../../domain/checkout";
+import { isServiceable, normalizeElement } from "../../domain/floor";
+import { distributeTips } from "../../domain/tips";
+import { ALLOWED_CLOCK_ACTIONS, clockStateOf, workedHoursByStaff } from "../../domain/timeTracking";
+import type {
+  BoundDevice,
+  CashSummary,
+  ClockAction,
+  CreatedDeviceLink,
+  DeviceLink,
+  DeviceRole,
+  FloorElement,
+  Id,
+  IsoDateTime,
+  MenuItem,
+  Payment,
+  Restaurant,
+  RestaurantSettings,
+  Shift,
+  ShiftClosure,
+  Staff,
+  TableGroup,
+  TableStatus,
+  Ticket,
+  TimeEntry,
+  TipSplitMode,
+  Zone,
+} from "../../domain/types";
+import {
+  RepositoryError,
+  isValidPin,
+  type ChangeListener,
+  type ChangedEntity,
+  type CheckoutInput,
+  type Repository,
+  type StaffInput,
+} from "../Repository";
+import { createDemoState, type DemoState } from "./seed";
+
+export interface DemoRepositoryOptions {
+  /** Estado inicial (por defecto, "Bar La Esquina"). */
+  state?: DemoState;
+  /** Reloj inyectable para tests. */
+  now?: () => number;
+  /** Origen para construir las URLs de vinculación. */
+  linkBaseUrl?: string;
+}
+
+const clone = <T,>(value: T): T => structuredClone(value);
+
+/**
+ * Implementación en memoria para la demo guiada en el propio bar: sin
+ * internet, sin backend y sin tocar datos reales. Reproduce las mismas
+ * reglas de negocio que el servidor (validaciones, cobro atómico, reparto
+ * de propinas) para que la demo se comporte igual que producción.
+ */
+export class DemoMemoryRepository implements Repository {
+  readonly kind = "demo" as const;
+  readonly restaurantId: Id;
+
+  private state: DemoState;
+  private readonly listeners = new Set<ChangeListener>();
+  private readonly now: () => number;
+  private readonly linkBaseUrl: string;
+  private seq = 0;
+
+  constructor(options: DemoRepositoryOptions = {}) {
+    this.state = options.state ?? createDemoState();
+    this.restaurantId = this.state.restaurant.id;
+    this.now = options.now ?? Date.now;
+    this.linkBaseUrl = options.linkBaseUrl ?? "https://turnofacil.es";
+  }
+
+  /** Vuelve al estado inicial de la demo. */
+  reset(): void {
+    this.state = createDemoState(this.now());
+    (["restaurant", "floor", "groups", "tickets", "payments", "shift", "staff", "time_entries", "devices"] as const).forEach((e) =>
+      this.emit(e),
+    );
+  }
+
+  // ─── utilidades internas ───────────────────────────────────────────────────
+
+  private nowIso(): IsoDateTime {
+    return new Date(this.now()).toISOString();
+  }
+
+  private newId(prefix: string): Id {
+    this.seq += 1;
+    return `${prefix}_${this.now().toString(36)}_${this.seq}`;
+  }
+
+  private emit(entity: ChangedEntity): void {
+    this.listeners.forEach((l) => l(entity));
+  }
+
+  private findElement(id: Id): FloorElement {
+    const el = this.state.elements.find((e) => e.id === id);
+    if (!el) throw new RepositoryError("not_found", "Elemento del plano no encontrado");
+    return el;
+  }
+
+  private findOpenTicket(tableId: Id): Ticket | undefined {
+    return this.state.tickets.find((t) => t.tableId === tableId);
+  }
+
+  private findLine(lineId: Id) {
+    for (const ticket of this.state.tickets) {
+      const line = ticket.lines.find((l) => l.id === lineId);
+      if (line) return { ticket, line };
+    }
+    throw new RepositoryError("not_found", "Línea de comanda no encontrada");
+  }
+
+  private assertNoOpenTicket(tableId: Id, label: string): void {
+    const t = this.findOpenTicket(tableId);
+    if (t && t.lines.length > 0) {
+      throw new RepositoryError("conflict", `${label} tiene una comanda abierta: cóbrala antes de borrarla`);
+    }
+  }
+
+  // ─── Local ─────────────────────────────────────────────────────────────────
+
+  async getRestaurant(): Promise<Restaurant> {
+    return clone(this.state.restaurant);
+  }
+
+  async updateSettings(patch: Partial<RestaurantSettings>): Promise<Restaurant> {
+    if (patch.alertMinutes !== undefined && (!Number.isInteger(patch.alertMinutes) || patch.alertMinutes < 1)) {
+      throw new RepositoryError("invalid", "El umbral de demora debe ser un número entero de minutos");
+    }
+    if (patch.name !== undefined && !patch.name.trim()) {
+      throw new RepositoryError("invalid", "El nombre del local no puede estar vacío");
+    }
+    this.state.restaurant = { ...this.state.restaurant, ...patch };
+    this.emit("restaurant");
+    return clone(this.state.restaurant);
+  }
+
+  // ─── Plano ─────────────────────────────────────────────────────────────────
+
+  async listZones(): Promise<Zone[]> {
+    return clone([...this.state.zones].sort((a, b) => a.sortOrder - b.sortOrder));
+  }
+
+  async listFloorElements(zoneId?: Id): Promise<FloorElement[]> {
+    return clone(this.state.elements.filter((e) => !zoneId || e.zoneId === zoneId));
+  }
+
+  async saveFloorLayout(zoneId: Id, elements: FloorElement[]): Promise<FloorElement[]> {
+    if (!this.state.zones.some((z) => z.id === zoneId)) throw new RepositoryError("not_found", "Zona no encontrada");
+    if (elements.some((e) => e.zoneId !== zoneId)) throw new RepositoryError("invalid", "Hay elementos de otra zona");
+
+    const incomingIds = new Set(elements.map((e) => e.id));
+    const removed = this.state.elements.filter((e) => e.zoneId === zoneId && !incomingIds.has(e.id));
+    removed.forEach((e) => this.assertNoOpenTicket(e.id, e.label));
+
+    const current = new Map(this.state.elements.map((e) => [e.id, e]));
+    const saved = elements.map((e) => {
+      const normalized = normalizeElement({ ...e, id: e.id || this.newId("el") });
+      // El estado de servicio lo gobierna la sala, no el editor del plano.
+      const prev = current.get(normalized.id);
+      return { ...normalized, status: prev?.status ?? "free" };
+    });
+
+    this.state.elements = [...this.state.elements.filter((e) => e.zoneId !== zoneId), ...saved];
+    this.emit("floor");
+    return clone(saved);
+  }
+
+  async setTableStatus(tableId: Id, status: TableStatus): Promise<void> {
+    const el = this.findElement(tableId);
+    if (!isServiceable(el.shape)) throw new RepositoryError("invalid", "Las paredes y columnas no tienen estado");
+    el.status = status;
+    this.emit("floor");
+  }
+
+  async deleteFloorElement(elementId: Id): Promise<void> {
+    const el = this.findElement(elementId);
+    this.assertNoOpenTicket(el.id, el.label);
+    this.state.elements = this.state.elements.filter((e) => e.id !== elementId);
+    this.state.groups = this.state.groups
+      .map((g) => ({ ...g, memberIds: g.memberIds.filter((id) => id !== elementId) }))
+      .filter((g) => g.memberIds.length > 1);
+    this.emit("floor");
+    this.emit("groups");
+  }
+
+  async listTableGroups(): Promise<TableGroup[]> {
+    return clone(this.state.groups);
+  }
+
+  async createTableGroup(memberIds: Id[]): Promise<TableGroup> {
+    const ids = [...new Set(memberIds)];
+    if (ids.length < 2) throw new RepositoryError("invalid", "Selecciona al menos dos mesas para unirlas");
+    ids.forEach((id) => {
+      const el = this.findElement(id);
+      if (!isServiceable(el.shape)) throw new RepositoryError("invalid", `${el.label} no es una mesa`);
+    });
+    if (this.state.groups.some((g) => g.memberIds.some((id) => ids.includes(id)))) {
+      throw new RepositoryError("conflict", "Alguna de las mesas ya está unida a otra");
+    }
+    const group: TableGroup = { id: this.newId("grp"), memberIds: ids, createdAt: this.nowIso() };
+    this.state.groups.push(group);
+    this.emit("groups");
+    return clone(group);
+  }
+
+  async dissolveTableGroup(groupId: Id): Promise<void> {
+    this.state.groups = this.state.groups.filter((g) => g.id !== groupId);
+    this.emit("groups");
+  }
+
+  // ─── Carta y comandas ──────────────────────────────────────────────────────
+
+  async listMenuItems(): Promise<MenuItem[]> {
+    return clone(this.state.menu.filter((m) => m.active));
+  }
+
+  async listOpenTickets(): Promise<Ticket[]> {
+    return clone(this.state.tickets);
+  }
+
+  async getOpenTicket(tableId: Id): Promise<Ticket | null> {
+    const t = this.findOpenTicket(tableId);
+    return t ? clone(t) : null;
+  }
+
+  async addLine(tableId: Id, menuItemId: Id, opts: { note?: string; staffId?: Id } = {}): Promise<Ticket> {
+    const table = this.findElement(tableId);
+    if (!isServiceable(table.shape)) throw new RepositoryError("invalid", "Solo se pueden pedir comandas en mesas o barras");
+    const item = this.state.menu.find((m) => m.id === menuItemId && m.active);
+    if (!item) throw new RepositoryError("not_found", "Producto no disponible");
+
+    let ticket = this.findOpenTicket(tableId);
+    if (!ticket) {
+      ticket = { id: this.newId("tk"), tableId, waiterStaffId: opts.staffId ?? null, openedAt: this.nowIso(), lastSentAt: null, lines: [] };
+      this.state.tickets.push(ticket);
+    }
+    const note = opts.note?.trim() || null;
+    const existing = ticket.lines.find((l) => l.status === "draft" && l.menuItemId === item.id && l.note === note);
+    if (existing) {
+      existing.qty += 1;
+    } else {
+      ticket.lines.push({
+        id: this.newId("ln"),
+        menuItemId: item.id,
+        name: item.name,
+        priceCents: item.priceCents,
+        qty: 1,
+        station: item.station,
+        note,
+        status: "draft",
+        sentAt: null,
+        readyAt: null,
+      });
+    }
+    if (table.status === "free") {
+      table.status = "occupied";
+      this.emit("floor");
+    }
+    this.emit("tickets");
+    return clone(ticket);
+  }
+
+  async setDraftLineQty(lineId: Id, qty: number): Promise<Ticket> {
+    const { ticket, line } = this.findLine(lineId);
+    if (line.status !== "draft") throw new RepositoryError("conflict", "La línea ya se envió a barra/cocina");
+    if (!Number.isInteger(qty) || qty < 0) throw new RepositoryError("invalid", "Cantidad no válida");
+    if (qty === 0) ticket.lines = ticket.lines.filter((l) => l.id !== lineId);
+    else line.qty = qty;
+    this.emit("tickets");
+    return clone(ticket);
+  }
+
+  async sendDraftLines(tableId: Id): Promise<Ticket> {
+    const ticket = this.findOpenTicket(tableId);
+    if (!ticket || !ticket.lines.some((l) => l.status === "draft")) {
+      throw new RepositoryError("invalid", "No hay nada pendiente de enviar");
+    }
+    const at = this.nowIso();
+    const autoReady = !this.state.restaurant.hasKitchenDisplay;
+    ticket.lines.forEach((l) => {
+      if (l.status === "draft") {
+        l.status = autoReady ? "ready" : "sent";
+        l.sentAt = at;
+        l.readyAt = autoReady ? at : null;
+      }
+    });
+    ticket.lastSentAt = at;
+    this.emit("tickets");
+    return clone(ticket);
+  }
+
+  async markLineReady(lineId: Id): Promise<void> {
+    const { line } = this.findLine(lineId);
+    if (line.status === "draft") throw new RepositoryError("conflict", "La línea aún no se ha enviado");
+    line.status = "ready";
+    line.readyAt = this.nowIso();
+    this.emit("tickets");
+  }
+
+  async reopenLine(lineId: Id): Promise<void> {
+    const { line } = this.findLine(lineId);
+    if (line.status !== "ready") return;
+    line.status = "sent";
+    line.readyAt = null;
+    this.emit("tickets");
+  }
+
+  // ─── Caja ──────────────────────────────────────────────────────────────────
+
+  async getCurrentShift(): Promise<Shift> {
+    return clone(this.state.shift);
+  }
+
+  async listShiftPayments(shiftId?: Id): Promise<Payment[]> {
+    const id = shiftId ?? this.state.shift.id;
+    return clone(this.state.payments.filter((p) => p.shiftId === id).sort((a, b) => b.paidAt.localeCompare(a.paidAt)));
+  }
+
+  async getCashSummary(shiftId?: Id): Promise<CashSummary> {
+    return summarizePayments(await this.listShiftPayments(shiftId));
+  }
+
+  async checkoutTable(input: CheckoutInput): Promise<Payment> {
+    const table = this.findElement(input.tableId);
+    const ticket = this.findOpenTicket(input.tableId);
+    if (!ticket || ticket.lines.length === 0) throw new RepositoryError("invalid", "La mesa no tiene nada que cobrar");
+    // Con KDS, lo no enviado no se ha servido. Sin pantalla en cocina se cobra directamente desde la mesa.
+    if (this.state.restaurant.hasKitchenDisplay && ticket.lines.some((l) => l.status === "draft")) {
+      throw new RepositoryError("conflict", "Hay productos sin enviar: envíalos o elimínalos antes de cobrar");
+    }
+    const subtotalCents = linesSubtotal(ticket.lines);
+    const settlement = computeSettlement({
+      method: input.method,
+      subtotalCents,
+      tipCents: Math.max(0, Math.round(input.tipCents)),
+      cardCents: input.cardCents,
+      cashGivenCents: input.cashGivenCents,
+    });
+    if (!settlement.settled) throw new RepositoryError("invalid", "El cobro no está completo");
+
+    const payment: Payment = {
+      id: this.newId("pay"),
+      shiftId: this.state.shift.id,
+      ticketId: ticket.id,
+      tableLabel: table.label,
+      method: input.method,
+      subtotalCents,
+      tipCents: Math.max(0, Math.round(input.tipCents)),
+      cardCents: settlement.cardCents,
+      cashCents: settlement.cashCents,
+      totalCents: settlement.totalCents,
+      staffId: input.staffId ?? ticket.waiterStaffId,
+      paidAt: this.nowIso(),
+    };
+    this.state.payments.push(payment);
+    this.state.tickets = this.state.tickets.filter((t) => t.id !== ticket.id);
+    this.state.groups = this.state.groups.filter((g) => !g.memberIds.includes(table.id));
+    table.status = "cleaning";
+    (["payments", "tickets", "groups", "floor"] as const).forEach((e) => this.emit(e));
+    return clone(payment);
+  }
+
+  async previewTipDistribution(mode: TipSplitMode): Promise<ShiftClosure> {
+    const shift = this.state.shift;
+    const closedAt = this.nowIso();
+    const totals = await this.getCashSummary(shift.id);
+    const hours = workedHoursByStaff(this.state.timeEntries, shift.openedAt, closedAt);
+    const allocations = distributeTips(
+      totals.tipsCents,
+      this.state.staff.filter((s) => s.active).map((s) => ({ staff: s, hoursWorked: hours.get(s.id) ?? 0 })),
+      mode,
+    );
+    return { shift: { ...clone(shift), closedAt, tipSplitMode: mode }, totals, allocations };
+  }
+
+  async closeShift(mode: TipSplitMode): Promise<ShiftClosure> {
+    const closure = await this.previewTipDistribution(mode);
+    this.state.closedShifts.push(closure.shift);
+    this.state.tipAllocations.push(...closure.allocations.map((a) => ({ ...a, shiftId: closure.shift.id })));
+    this.state.shift = { id: this.newId("shift"), openedAt: closure.shift.closedAt!, closedAt: null, tipSplitMode: null };
+    this.emit("shift");
+    this.emit("payments");
+    return closure;
+  }
+
+  // ─── Equipo y fichajes ─────────────────────────────────────────────────────
+
+  async listStaff(): Promise<Staff[]> {
+    return clone(this.state.staff);
+  }
+
+  async verifyPin(pin: string): Promise<Staff | null> {
+    if (!isValidPin(pin)) return null;
+    const staffId = Object.entries(this.state.pins).find(([, p]) => p === pin)?.[0];
+    const member = this.state.staff.find((s) => s.id === staffId && s.active);
+    return member ? clone(member) : null;
+  }
+
+  async upsertStaff(input: StaffInput): Promise<Staff> {
+    const fullName = input.fullName.trim();
+    if (!fullName) throw new RepositoryError("invalid", "El nombre es obligatorio");
+    if (input.id) {
+      const member = this.state.staff.find((s) => s.id === input.id);
+      if (!member) throw new RepositoryError("not_found", "Empleado no encontrado");
+      Object.assign(member, { fullName, role: input.role, weight: input.weight ?? member.weight, active: input.active ?? member.active });
+      this.emit("staff");
+      return clone(member);
+    }
+    const member: Staff = { id: this.newId("st"), fullName, role: input.role, weight: input.weight ?? 1, active: input.active ?? true };
+    this.state.staff.push(member);
+    this.emit("staff");
+    return clone(member);
+  }
+
+  async setStaffPin(staffId: Id, pin: string): Promise<void> {
+    if (!isValidPin(pin)) throw new RepositoryError("invalid", "El PIN debe tener 4 dígitos");
+    if (!this.state.staff.some((s) => s.id === staffId)) throw new RepositoryError("not_found", "Empleado no encontrado");
+    if (Object.entries(this.state.pins).some(([id, p]) => p === pin && id !== staffId)) {
+      throw new RepositoryError("conflict", "Ese PIN ya lo usa otra persona del equipo");
+    }
+    this.state.pins[staffId] = pin;
+  }
+
+  async clock(staffId: Id, action: ClockAction): Promise<TimeEntry> {
+    if (!this.state.staff.some((s) => s.id === staffId)) throw new RepositoryError("not_found", "Empleado no encontrado");
+    const current = clockStateOf(this.state.timeEntries, staffId);
+    if (!(ALLOWED_CLOCK_ACTIONS[current] as readonly ClockAction[]).includes(action)) {
+      throw new RepositoryError("conflict", `No se puede fichar "${action}" en estado "${current}"`);
+    }
+    const entry: TimeEntry = { id: this.newId("te"), staffId, action, at: this.nowIso(), correctionReason: null };
+    this.state.timeEntries.push(entry);
+    this.emit("time_entries");
+    return clone(entry);
+  }
+
+  async listTimeEntries(range: { from: IsoDateTime; to: IsoDateTime; staffId?: Id }): Promise<TimeEntry[]> {
+    return clone(
+      this.state.timeEntries
+        .filter((e) => e.at >= range.from && e.at <= range.to && (!range.staffId || e.staffId === range.staffId))
+        .sort((a, b) => a.at.localeCompare(b.at)),
+    );
+  }
+
+  // ─── Dispositivos ──────────────────────────────────────────────────────────
+
+  async listDevices(): Promise<BoundDevice[]> {
+    return clone(this.state.devices);
+  }
+
+  async revokeDevice(deviceId: Id): Promise<void> {
+    const dev = this.state.devices.find((d) => d.id === deviceId);
+    if (!dev) throw new RepositoryError("not_found", "Dispositivo no encontrado");
+    dev.revokedAt ??= this.nowIso();
+    this.emit("devices");
+  }
+
+  async listDeviceLinks(): Promise<DeviceLink[]> {
+    return clone(this.state.deviceLinks.map(({ token: _token, ...link }) => link));
+  }
+
+  async createDeviceLink(input: { role: DeviceRole; label: string; ttlMinutes: number }): Promise<CreatedDeviceLink> {
+    if (!input.label.trim()) throw new RepositoryError("invalid", "Pon un nombre al enlace (p. ej. «Tablet cocina»)");
+    if (!(input.ttlMinutes > 0)) throw new RepositoryError("invalid", "La caducidad debe ser positiva");
+    const token = `TF-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+    const link: DeviceLink = {
+      id: this.newId("qr"),
+      label: input.label.trim(),
+      role: input.role,
+      expiresAt: new Date(this.now() + input.ttlMinutes * 60_000).toISOString(),
+      revokedAt: null,
+      usedAt: null,
+    };
+    this.state.deviceLinks.push({ ...link, token });
+    this.emit("devices");
+    return { link: clone(link), token, url: `${this.linkBaseUrl}/vincular?token=${encodeURIComponent(token)}` };
+  }
+
+  async revokeDeviceLink(linkId: Id): Promise<void> {
+    const link = this.state.deviceLinks.find((l) => l.id === linkId);
+    if (!link) throw new RepositoryError("not_found", "Enlace no encontrado");
+    link.revokedAt ??= this.nowIso();
+    this.emit("devices");
+  }
+
+  subscribe(listener: ChangeListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+}

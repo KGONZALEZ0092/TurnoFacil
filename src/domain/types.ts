@@ -1,0 +1,200 @@
+/**
+ * Modelo de dominio de TurnoFácil.
+ *
+ * Independiente de la UI y del backend: lo usan tanto `DemoMemoryRepository`
+ * como `SupabaseRepository`. Los importes van siempre en céntimos (enteros)
+ * y las fechas en ISO 8601 (UTC).
+ */
+
+export type Id = string;
+export type IsoDateTime = string;
+export type Cents = number;
+
+// ─── Local y roles ────────────────────────────────────────────────────────────
+
+export type StaffRole = "owner" | "manager" | "waiter" | "kitchen";
+/** Roles con los que se puede vincular un dispositivo por QR/enlace. */
+export type DeviceRole = Extract<StaffRole, "waiter" | "kitchen">;
+
+export type TipSplitMode = "hours" | "weight" | "equal";
+
+export interface Restaurant {
+  id: Id;
+  name: string;
+  /** Minutos a partir de los cuales una comanda pasa a DEMORA en el KDS. */
+  alertMinutes: number;
+  /** `false` = local sin pantalla en cocina: se sirve/cobra sin esperar al KDS. */
+  hasKitchenDisplay: boolean;
+  tipSplitMode: TipSplitMode;
+}
+
+export type RestaurantSettings = Pick<Restaurant, "name" | "alertMinutes" | "hasKitchenDisplay" | "tipSplitMode">;
+
+// ─── Plano ────────────────────────────────────────────────────────────────────
+
+export interface Zone {
+  id: Id;
+  name: string;
+  sortOrder: number;
+}
+
+export type ElementShape = "square" | "rect" | "circle" | "bar" | "wall" | "column";
+export type ElementStyle = "standard" | "wood" | "contrast";
+export type TableStatus = "free" | "occupied" | "bill_requested" | "cleaning";
+
+/** Mesa, barra, pared o columna del plano. Coordenadas en % (0–100) del lienzo de la zona. */
+export interface FloorElement {
+  id: Id;
+  zoneId: Id;
+  label: string;
+  shape: ElementShape;
+  style: ElementStyle;
+  seats: number;
+  xPct: number;
+  yPct: number;
+  wPct: number;
+  hPct: number;
+  rotationDeg: number;
+  status: TableStatus;
+}
+
+export interface TableGroup {
+  id: Id;
+  memberIds: Id[];
+  createdAt: IsoDateTime;
+}
+
+// ─── Carta y comandas ─────────────────────────────────────────────────────────
+
+export type MenuCategory = "drinks" | "tapas" | "food";
+export type Station = "bar" | "kitchen";
+
+export interface MenuItem {
+  id: Id;
+  name: string;
+  category: MenuCategory;
+  priceCents: Cents;
+  station: Station;
+  active: boolean;
+  sortOrder: number;
+}
+
+/** draft = aún en el móvil del camarero · sent = en barra/cocina · ready = marcada como lista en el KDS. */
+export type LineStatus = "draft" | "sent" | "ready";
+
+export interface TicketLine {
+  id: Id;
+  menuItemId: Id | null;
+  name: string;
+  priceCents: Cents;
+  qty: number;
+  station: Station;
+  note: string | null;
+  status: LineStatus;
+  sentAt: IsoDateTime | null;
+  readyAt: IsoDateTime | null;
+}
+
+export interface Ticket {
+  id: Id;
+  tableId: Id;
+  waiterStaffId: Id | null;
+  openedAt: IsoDateTime;
+  lastSentAt: IsoDateTime | null;
+  lines: TicketLine[];
+}
+
+// ─── Caja ─────────────────────────────────────────────────────────────────────
+
+export type PayMethod = "card" | "cash" | "mixed";
+
+export interface Payment {
+  id: Id;
+  shiftId: Id;
+  ticketId: Id | null;
+  tableLabel: string;
+  method: PayMethod;
+  subtotalCents: Cents;
+  tipCents: Cents;
+  cardCents: Cents;
+  cashCents: Cents;
+  totalCents: Cents;
+  staffId: Id | null;
+  paidAt: IsoDateTime;
+}
+
+export interface Shift {
+  id: Id;
+  openedAt: IsoDateTime;
+  closedAt: IsoDateTime | null;
+  tipSplitMode: TipSplitMode | null;
+}
+
+export interface TipAllocation {
+  staffId: Id;
+  shareCents: Cents;
+}
+
+export interface ShiftClosure {
+  shift: Shift;
+  totals: CashSummary;
+  allocations: TipAllocation[];
+}
+
+export interface CashSummary {
+  cashCents: Cents;
+  cardCents: Cents;
+  tipsCents: Cents;
+  closedTables: number;
+}
+
+// ─── Equipo y fichajes ────────────────────────────────────────────────────────
+
+/** Empleado tal y como lo ve el cliente: el hash del PIN nunca sale del servidor. */
+export interface Staff {
+  id: Id;
+  fullName: string;
+  role: StaffRole;
+  /** Peso para el reparto de propinas "por peso" (1 = normal). */
+  weight: number;
+  active: boolean;
+}
+
+export type ClockAction = "in" | "pause" | "resume" | "out";
+
+export interface TimeEntry {
+  id: Id;
+  staffId: Id;
+  action: ClockAction;
+  at: IsoDateTime;
+  /** Si es una corrección manual, motivo obligatorio (requisito para gestoría). */
+  correctionReason: string | null;
+}
+
+// ─── Dispositivos ─────────────────────────────────────────────────────────────
+
+export interface BoundDevice {
+  id: Id;
+  label: string;
+  role: DeviceRole;
+  lastSeenAt: IsoDateTime | null;
+  batteryPct: number | null;
+  charging: boolean | null;
+  revokedAt: IsoDateTime | null;
+}
+
+export interface DeviceLink {
+  id: Id;
+  label: string;
+  role: DeviceRole;
+  expiresAt: IsoDateTime;
+  revokedAt: IsoDateTime | null;
+  usedAt: IsoDateTime | null;
+}
+
+/** El token en claro solo existe en el momento de crearlo (en BD se guarda su hash). */
+export interface CreatedDeviceLink {
+  link: DeviceLink;
+  token: string;
+  url: string;
+}
