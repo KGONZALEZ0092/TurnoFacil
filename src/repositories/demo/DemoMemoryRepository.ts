@@ -12,7 +12,8 @@ import {
   type ShiftSwapRequest,
   type ShiftSwapResolution,
 } from "../../domain/rota";
-import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
+import { MAX_GUESTS, defaultCourse, resolveModifiers, sameModifiers, sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
+import { MAX_DISCOUNT_PCT, MIN_ADJUST_REASON, firesOnSend, isHeld, makeLine, makeTicket, planCheckout } from "../../domain/order";
 import { ALLOWED_CLOCK_ACTIONS, clockStateOf, workedHoursByStaff } from "../../domain/timeTracking";
 import { buildWorkSessions, sessionIdOf, validateSessionCorrection, type SessionCorrection } from "../../domain/timeReport";
 import {
@@ -28,6 +29,7 @@ import type {
   CashSummary,
   ClosedOrder,
   ClockAction,
+  Course,
   CreatedDeviceLink,
   DeviceLink,
   DeviceRole,
@@ -59,7 +61,9 @@ import {
   isValidPin,
   type ChangeListener,
   type ChangedEntity,
+  type AddLineOptions,
   type CheckoutInput,
+  type LineAdjustment,
   type Repository,
   type StaffInput,
 } from "../Repository";
@@ -331,6 +335,9 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
         station: v.station,
         active: v.active ?? item.active,
         sortOrder: v.sortOrder ?? item.sortOrder,
+        allergens: v.allergens ?? item.allergens,
+        modifierGroups: v.modifierGroups ?? item.modifierGroups,
+        course: v.course === undefined ? item.course : v.course,
       });
       this.emit("menu");
       return clone(item);
@@ -344,6 +351,9 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
       station: v.station,
       active: v.active ?? true,
       sortOrder: v.sortOrder ?? Math.max(-1, ...sameCategory.map((m) => m.sortOrder)) + 1,
+      allergens: v.allergens ?? [],
+      modifierGroups: v.modifierGroups ?? [],
+      course: v.course === undefined ? defaultCourse(v.category) : v.course,
     };
     this.state.menu.push(item);
     this.emit("menu");
@@ -369,40 +379,120 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
     return t ? clone(t) : null;
   }
 
-  async addLine(tableId: Id, menuItemId: Id, opts: { note?: string; staffId?: Id } = {}): Promise<Ticket> {
+  private openTicketFor(tableId: Id, staffId?: Id): Ticket {
     const table = this.findElement(tableId);
     if (!isServiceable(table.shape)) throw new RepositoryError("invalid", "Solo se pueden pedir comandas en mesas o barras");
-    const item = this.state.menu.find((m) => m.id === menuItemId && m.active);
-    if (!item) throw new RepositoryError("not_found", "Producto no disponible");
-
     let ticket = this.findOpenTicket(tableId);
     if (!ticket) {
-      ticket = { id: this.newId("tk"), tableId, waiterStaffId: opts.staffId ?? null, openedAt: this.nowIso(), lastSentAt: null, lines: [] };
+      ticket = makeTicket({ id: this.newId("tk"), tableId, waiterStaffId: staffId ?? null, openedAt: this.nowIso() });
       this.state.tickets.push(ticket);
-    }
-    const note = opts.note?.trim() || null;
-    const existing = ticket.lines.find((l) => l.status === "draft" && l.menuItemId === item.id && l.note === note);
-    if (existing) {
-      existing.qty += 1;
-    } else {
-      ticket.lines.push({
-        id: this.newId("ln"),
-        menuItemId: item.id,
-        name: item.name,
-        priceCents: item.priceCents,
-        qty: 1,
-        station: item.station,
-        note,
-        status: "draft",
-        sentAt: null,
-        readyAt: null,
-      });
     }
     // Pedir en una mesa libre o recién cobrada (por limpiar) la marca como ocupada.
     if (table.status === "free" || table.status === "cleaning") {
       table.status = "occupied";
       this.emit("floor");
     }
+    return ticket;
+  }
+
+  async addLine(tableId: Id, menuItemId: Id, opts: AddLineOptions = {}): Promise<Ticket> {
+    const table = this.findElement(tableId);
+    if (!isServiceable(table.shape)) throw new RepositoryError("invalid", "Solo se pueden pedir comandas en mesas o barras");
+    const item = this.state.menu.find((m) => m.id === menuItemId && m.active);
+    if (!item) throw new RepositoryError("not_found", "Producto no disponible");
+    const resolved = resolveModifiers(item, opts.modifiers ?? []);
+    if (!resolved.ok) throw new RepositoryError("invalid", resolved.error);
+    const course = opts.course === undefined ? item.course : opts.course;
+
+    const ticket = this.openTicketFor(tableId, opts.staffId);
+    const note = opts.note?.trim() || null;
+    const existing = ticket.lines.find(
+      (l) => l.status === "draft" && l.menuItemId === item.id && l.note === note && l.course === course && sameModifiers(l.modifiers, resolved.modifiers),
+    );
+    if (existing) {
+      existing.qty += 1;
+    } else {
+      ticket.lines.push(
+        makeLine({
+          id: this.newId("ln"), menuItemId: item.id, name: item.name, priceCents: resolved.unitPriceCents, qty: 1, station: item.station,
+          note, status: "draft", allergens: [...item.allergens], modifiers: resolved.modifiers, course,
+        }),
+      );
+    }
+    this.emit("tickets");
+    return clone(ticket);
+  }
+
+  async setLineCourse(lineId: Id, course: Course | null): Promise<Ticket> {
+    const { ticket, line } = this.findLine(lineId);
+    if (line.status !== "draft") throw new RepositoryError("conflict", "La línea ya se envió a barra/cocina");
+    if (course !== null && ![1, 2, 3].includes(course)) throw new RepositoryError("invalid", "Tiempo no válido");
+    line.course = course;
+    this.emit("tickets");
+    return clone(ticket);
+  }
+
+  async fireCourse(tableId: Id, course: Course): Promise<Ticket> {
+    const ticket = this.findOpenTicket(tableId);
+    const held = ticket?.lines.filter((l) => isHeld(l) && l.course === course) ?? [];
+    if (!ticket || held.length === 0) throw new RepositoryError("invalid", "No hay nada esperando de ese tiempo");
+    const at = this.nowIso();
+    held.forEach((l) => (l.firedAt = at));
+    this.emit("tickets");
+    return clone(ticket);
+  }
+
+  async markLineServed(lineId: Id): Promise<void> {
+    const { line } = this.findLine(lineId);
+    if (line.status === "draft") throw new RepositoryError("conflict", "La línea aún no se ha enviado");
+    line.servedAt = this.nowIso();
+    this.emit("tickets");
+  }
+
+  async setGuests(tableId: Id, guests: number | null): Promise<Ticket> {
+    if (guests !== null && (!Number.isInteger(guests) || guests < 1 || guests > MAX_GUESTS)) {
+      throw new RepositoryError("invalid", "Número de comensales no válido");
+    }
+    const ticket = this.openTicketFor(tableId);
+    ticket.guests = guests;
+    this.emit("tickets");
+    return clone(ticket);
+  }
+
+  /** En la demo cualquiera hace de gerente (la pantalla pide PIN a quien no lo es); si viene PIN, se comprueba. */
+  private async authorizeManager(managerPin?: string): Promise<void> {
+    if (managerPin === undefined) return;
+    const staff = await this.verifyPin(managerPin, { managerOnly: true });
+    if (!staff) throw new RepositoryError("forbidden", "PIN de gerente no válido");
+  }
+
+  async adjustLine(input: LineAdjustment): Promise<Ticket> {
+    const reason = input.reason.trim();
+    if (input.action !== "uncomp" && reason.length < MIN_ADJUST_REASON) throw new RepositoryError("invalid", "Escribe el motivo");
+    await this.authorizeManager(input.managerPin);
+    const { ticket, line } = this.findLine(input.lineId);
+    if (line.voidReason !== null) throw new RepositoryError("conflict", "La línea ya está anulada");
+    if (line.paidQty > 0) throw new RepositoryError("conflict", "Esa línea ya está cobrada en parte");
+    if (input.action === "void") {
+      if (line.status === "draft") throw new RepositoryError("invalid", "Lo que no se ha enviado se quita sin más");
+      line.voidReason = reason;
+    } else {
+      line.compReason = input.action === "comp" ? reason : null;
+    }
+    this.emit("tickets");
+    return clone(ticket);
+  }
+
+  async setDiscount(input: { tableId: Id; pct: number; reason: string; managerPin?: string }): Promise<Ticket> {
+    if (!Number.isInteger(input.pct) || input.pct < 0 || input.pct > MAX_DISCOUNT_PCT) throw new RepositoryError("invalid", "Descuento no válido");
+    const reason = input.reason.trim();
+    if (input.pct > 0 && reason.length < MIN_ADJUST_REASON) throw new RepositoryError("invalid", "Escribe el motivo");
+    await this.authorizeManager(input.managerPin);
+    const ticket = this.findOpenTicket(input.tableId);
+    if (!ticket) throw new RepositoryError("not_found", "La mesa no tiene comanda");
+    if (ticket.paidCents > 0) throw new RepositoryError("conflict", "La cuenta ya está cobrada en parte");
+    ticket.discountPct = input.pct;
+    ticket.discountReason = input.pct > 0 ? reason : null;
     this.emit("tickets");
     return clone(ticket);
   }
@@ -426,8 +516,11 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
     const autoReady = !this.state.restaurant.hasKitchenDisplay;
     ticket.lines.forEach((l) => {
       if (l.status === "draft") {
+        // Sin pantalla en cocina no hay nada que retener: todo sale ya y se da por listo.
+        const fires = autoReady || firesOnSend(l.course);
         l.status = autoReady ? "ready" : "sent";
         l.sentAt = at;
+        l.firedAt = fires ? at : null;
         l.readyAt = autoReady ? at : null;
       }
     });
@@ -439,6 +532,8 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
   async markLineReady(lineId: Id): Promise<void> {
     const { line } = this.findLine(lineId);
     if (line.status === "draft") throw new RepositoryError("conflict", "La línea aún no se ha enviado");
+    if (line.voidReason !== null) throw new RepositoryError("conflict", "La línea está anulada");
+    line.firedAt ??= this.nowIso();
     line.status = "ready";
     line.readyAt = this.nowIso();
     this.emit("tickets");
@@ -477,7 +572,9 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
     if (this.state.restaurant.hasKitchenDisplay && ticket.lines.some((l) => l.status === "draft")) {
       throw new RepositoryError("conflict", "Hay productos sin enviar: envíalos o elimínalos antes de cobrar");
     }
-    const subtotalCents = linesSubtotal(ticket.lines);
+    const plan = planCheckout(ticket, input.part);
+    if (!plan.ok) throw new RepositoryError("invalid", plan.error);
+    const subtotalCents = plan.amountCents;
     const settlement = computeSettlement({
       method: input.method,
       subtotalCents,
@@ -485,7 +582,7 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
       cardCents: input.cardCents,
       cashGivenCents: input.cashGivenCents,
     });
-    if (!settlement.settled) throw new RepositoryError("invalid", "El cobro no está completo");
+    if (!settlement.settled && subtotalCents > 0) throw new RepositoryError("invalid", "El cobro no está completo");
 
     const payment: Payment = {
       id: this.newId("pay"),
@@ -501,6 +598,17 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
       staffId: input.staffId ?? ticket.waiterStaffId,
       paidAt: this.nowIso(),
     };
+    for (const p of plan.lines) {
+      const l = ticket.lines.find((x) => x.id === p.lineId);
+      if (l) l.paidQty += p.qty;
+    }
+    ticket.paidCents += subtotalCents;
+    if (!plan.closes) {
+      this.state.payments.push(payment);
+      if (input.clientOpId) this.checkoutsByOp.set(`${this.restaurantId}:${input.clientOpId}`, clone(payment));
+      (["payments", "tickets"] as const).forEach((e) => this.emit(e));
+      return clone(payment);
+    }
     this.state.payments.push(payment);
     this.state.closedTickets.push(clone(ticket));
     if (input.clientOpId) this.checkoutsByOp.set(`${this.restaurantId}:${input.clientOpId}`, clone(payment));

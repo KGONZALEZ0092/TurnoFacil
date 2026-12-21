@@ -5,7 +5,11 @@
  * Cuando el esquema crezca conviene sustituirlos por `supabase gen types typescript`.
  */
 import { shiftDate, slotOf, type RotaShift } from "../../domain/rota";
+import { normalizeAllergens } from "../../domain/menu";
 import type {
+  Course,
+  LineModifier,
+  ModifierGroup,
   BoundDevice,
   DeviceLink,
   FloorElement,
@@ -107,7 +111,12 @@ export interface MenuItemRow {
   station: MenuItem["station"];
   active: boolean;
   sort_order: number;
+  allergens?: string[] | null;
+  modifier_groups?: ModifierGroup[] | null;
+  course?: number | null;
 }
+export const MENU_ITEM_COLUMNS = "id, name, category, price_cents, station, active, sort_order, allergens, modifier_groups, course";
+const toCourse = (v: number | null | undefined): Course | null => (v === 1 || v === 2 || v === 3 ? v : null);
 export const toMenuItem = (r: MenuItemRow): MenuItem => ({
   id: r.id,
   name: r.name,
@@ -116,6 +125,9 @@ export const toMenuItem = (r: MenuItemRow): MenuItem => ({
   station: r.station,
   active: r.active,
   sortOrder: r.sort_order,
+  allergens: normalizeAllergens(r.allergens ?? []),
+  modifierGroups: Array.isArray(r.modifier_groups) ? r.modifier_groups : [],
+  course: toCourse(r.course),
 });
 
 /**
@@ -135,7 +147,17 @@ export interface TicketLineRow {
   sent_at: string | null;
   ready_at: string | null;
   created_at: string;
+  allergens?: string[] | null;
+  modifiers?: LineModifier[] | null;
+  course?: number | null;
+  fired_at?: string | null;
+  served_at?: string | null;
+  comp_reason?: string | null;
+  void_reason?: string | null;
+  paid_qty?: number | null;
 }
+export const LINE_COLUMNS =
+  "id, order_id, menu_item_id, title, unit_price_cents, qty, station, notes, status, sent_at, ready_at, created_at, allergens, modifiers, course, fired_at, served_at, comp_reason, void_reason, paid_qty";
 export const lineStatusOf = (r: Pick<TicketLineRow, "status" | "sent_at">): TicketLine["status"] =>
   r.sent_at === null ? "draft" : r.status === "ready" ? "ready" : "sent";
 export const toTicketLine = (r: TicketLineRow): TicketLine => ({
@@ -149,6 +171,14 @@ export const toTicketLine = (r: TicketLineRow): TicketLine => ({
   status: lineStatusOf(r),
   sentAt: r.sent_at,
   readyAt: r.ready_at,
+  allergens: normalizeAllergens(r.allergens ?? []),
+  modifiers: Array.isArray(r.modifiers) ? r.modifiers : [],
+  course: toCourse(r.course),
+  firedAt: r.fired_at ?? null,
+  servedAt: r.served_at ?? null,
+  compReason: r.comp_reason ?? null,
+  voidReason: r.void_reason ?? null,
+  paidQty: r.paid_qty ?? 0,
 });
 
 /** Tabla `orders` (comanda de una mesa) con sus `order_items`. */
@@ -157,10 +187,13 @@ export interface TicketRow {
   table_id: string;
   opened_by_staff_id: string | null;
   opened_at: string;
+  guests?: number | null;
+  discount_pct?: number | null;
+  discount_reason?: string | null;
+  paid_cents?: number | null;
   order_items?: TicketLineRow[];
 }
-export const TICKET_SELECT =
-  "id, table_id, opened_by_staff_id, opened_at, order_items (id, order_id, menu_item_id, title, unit_price_cents, qty, station, notes, status, sent_at, ready_at, created_at)";
+export const TICKET_SELECT = `id, table_id, opened_by_staff_id, opened_at, guests, discount_pct, discount_reason, paid_cents, order_items (${LINE_COLUMNS})`;
 export const toTicket = (r: TicketRow): Ticket => {
   const lines = [...(r.order_items ?? [])].sort((a, b) => a.created_at.localeCompare(b.created_at));
   const sent = lines.map((l) => l.sent_at).filter((v): v is string => v !== null).sort();
@@ -171,6 +204,10 @@ export const toTicket = (r: TicketRow): Ticket => {
     openedAt: r.opened_at,
     lastSentAt: sent.length > 0 ? sent[sent.length - 1] : null,
     lines: lines.map(toTicketLine),
+    guests: r.guests ?? null,
+    discountPct: r.discount_pct ?? 0,
+    discountReason: r.discount_reason ?? null,
+    paidCents: r.paid_cents ?? 0,
   };
 };
 

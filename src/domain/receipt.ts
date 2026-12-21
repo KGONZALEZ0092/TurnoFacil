@@ -3,6 +3,7 @@
  * ni sustituye a Veri*factu / TicketBAI.
  */
 import { linesSubtotal } from "./checkout";
+import { modifiersLabel } from "./menu";
 import type { Cents, Payment, TicketLine } from "./types";
 
 export const RECEIPT_DISCLAIMER = "Comprobante interno. No es una factura ni un documento fiscal.";
@@ -18,13 +19,17 @@ export interface ReceiptLine {
 export function receiptLines(lines: readonly TicketLine[]): ReceiptLine[] {
   const out: ReceiptLine[] = [];
   for (const l of lines) {
-    if (l.qty <= 0) continue;
-    const same = out.find((r) => r.name === l.name && r.unitCents === l.priceCents);
+    // Lo anulado no aparece; lo invitado sale a 0 € para que el cliente lo vea.
+    if (l.qty <= 0 || l.voidReason !== null) continue;
+    const comp = l.compReason !== null;
+    const name = `${l.name}${l.modifiers.length ? ` (${modifiersLabel(l.modifiers)})` : ""}${comp ? " · invitación" : ""}`;
+    const unit = comp ? 0 : l.priceCents;
+    const same = out.find((r) => r.name === name && r.unitCents === unit);
     if (same) {
       same.qty += l.qty;
-      same.totalCents += l.priceCents * l.qty;
+      same.totalCents += unit * l.qty;
     } else {
-      out.push({ name: l.name, qty: l.qty, unitCents: l.priceCents, totalCents: l.priceCents * l.qty });
+      out.push({ name, qty: l.qty, unitCents: unit, totalCents: unit * l.qty });
     }
   }
   return out;

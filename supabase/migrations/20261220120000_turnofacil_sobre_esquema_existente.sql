@@ -93,7 +93,8 @@ declare
     'checkout_table', 'close_shift', 'current_shift', 'delete_floor_elements', 'create_temporary_link',
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
     'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat',
-    'clock_staff_by_pin', 'correct_work_session', 'request_shift_swap', 'resolve_shift_swap', 'tf_shifts_guard'];
+    'clock_staff_by_pin', 'correct_work_session', 'request_shift_swap', 'resolve_shift_swap', 'tf_shifts_guard',
+    'tf_order_items_price', 'tf_orders_guard', 'tf_manager_ok', 'adjust_order_line', 'set_order_discount'];
 begin
   -- 1) Columnas
   foreach v in array required_cols loop
@@ -258,12 +259,41 @@ create table public.menu_items (
   station text not null check (station in ('bar', 'kitchen')),
   active boolean not null default true,
   sort_order integer not null default 0,
+  -- Los 14 alérgenos de declaración obligatoria (Reglamento UE 1169/2011).
+  allergens text[] not null default '{}' check (allergens <@ array['gluten', 'crustaceans', 'eggs', 'fish', 'peanuts', 'soy',
+    'milk', 'nuts', 'celery', 'mustard', 'sesame', 'sulphites', 'lupin', 'molluscs']),
+  -- Opciones y extras: [{id, name, min, max, options: [{id, name, priceCents}]}]
+  modifier_groups jsonb not null default '[]' check (jsonb_typeof(modifier_groups) = 'array'),
+  -- Tiempo por defecto (1 primeros, 2 segundos, 3 postres; null = sale al momento)
+  course smallint check (course between 1 and 3),
   created_at timestamptz not null default now()
 );
 create unique index menu_items_unique_name_idx on public.menu_items (restaurant_id, category, lower(name));
 
 alter table public.order_items
-  add column if not exists menu_item_id uuid references public.menu_items (id) on delete set null;
+  add column if not exists menu_item_id uuid references public.menu_items (id) on delete set null,
+  -- Opciones elegidas (copiadas con su nombre y precio) y alérgenos del producto al pedirlo.
+  add column if not exists modifiers jsonb not null default '[]',
+  add column if not exists allergens text[] not null default '{}',
+  -- Tiempos: course (1-3 o null) y fired_at = cuándo se marchó a cocina (null = esperando «Marchar»).
+  add column if not exists course smallint check (course between 1 and 3),
+  add column if not exists fired_at timestamptz,
+  add column if not exists served_at timestamptz,
+  -- Invitación / anulación (solo gerente o con PIN de gerente, por adjust_order_line) y unidades ya cobradas.
+  add column if not exists comp_reason text,
+  add column if not exists void_reason text,
+  add column if not exists voided_at timestamptz,
+  add column if not exists adjusted_by_staff_id uuid references public.staff_members (id) on delete set null,
+  add column if not exists paid_qty integer not null default 0 check (paid_qty >= 0);
+update public.order_items set fired_at = sent_at where fired_at is null and sent_at is not null;
+
+-- Comanda: comensales, descuento (con motivo) y lo ya cobrado si se divide la cuenta.
+alter table public.orders
+  add column if not exists guests integer check (guests between 1 and 99),
+  add column if not exists discount_pct integer not null default 0 check (discount_pct between 0 and 100),
+  add column if not exists discount_reason text,
+  add column if not exists discount_by_staff_id uuid references public.staff_members (id) on delete set null,
+  add column if not exists paid_cents integer not null default 0 check (paid_cents >= 0);
 
 create table public.tip_allocations (
   restaurant_id uuid not null references public.restaurants (id) on delete cascade,
@@ -431,9 +461,17 @@ begin
     end if;
     return old;
   end if;
+  -- Invitar, anular y cobrar solo por RPC (dejan motivo y quién lo hizo).
+  if (new.comp_reason, new.void_reason, new.voided_at, new.paid_qty, new.adjusted_by_staff_id)
+       is distinct from (old.comp_reason, old.void_reason, old.voided_at, old.paid_qty, old.adjusted_by_staff_id)
+     and current_setting('tf.trusted', true) is distinct from 'on' then
+    raise exception 'Las invitaciones y anulaciones se hacen desde la app (con motivo)' using errcode = '42501';
+  end if;
   if old.sent_at is not null
-     and (new.title, new.unit_price_cents, new.qty, new.menu_item_id, new.order_id, new.restaurant_id, new.sent_at)
-         is distinct from (old.title, old.unit_price_cents, old.qty, old.menu_item_id, old.order_id, old.restaurant_id, old.sent_at)
+     and (new.title, new.unit_price_cents, new.qty, new.menu_item_id, new.order_id, new.restaurant_id, new.sent_at,
+          new.modifiers, new.course)
+         is distinct from (old.title, old.unit_price_cents, old.qty, old.menu_item_id, old.order_id, old.restaurant_id, old.sent_at,
+          old.modifiers, old.course)
      and not public.tf_is_manager(old.restaurant_id) then
     raise exception 'La línea ya se envió a barra/cocina' using errcode = '42501';
   end if;
@@ -442,6 +480,102 @@ end;
 $$;
 create trigger tf_order_items_guard before update or delete on public.order_items
   for each row execute function public.tf_order_items_guard();
+
+-- El precio de una línea lo pone el servidor a partir de la carta (no se fía del cliente):
+-- nombre, precio + extras, estación y alérgenos. Las opciones se validan (mín./máx. por grupo).
+create function public.tf_order_items_price()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_item public.menu_items;
+  v_group jsonb;
+  v_opt jsonb;
+  v_mods jsonb := '[]';
+  v_extra integer := 0;
+  v_n integer;
+  v_picks jsonb := coalesce(new.modifiers, '[]');
+begin
+  if auth.uid() is null or current_setting('tf.trusted', true) = 'on' then
+    return new;
+  end if;
+  if tg_op = 'INSERT' then
+    new.comp_reason := null; new.void_reason := null; new.voided_at := null;
+    new.adjusted_by_staff_id := null; new.paid_qty := 0;
+  elsif new.menu_item_id is not distinct from old.menu_item_id and new.modifiers is not distinct from old.modifiers then
+    -- Solo cambia cantidad/estado: se conserva lo copiado de la carta.
+    new.title := old.title; new.unit_price_cents := old.unit_price_cents;
+    new.station := old.station; new.allergens := old.allergens;
+    return new;
+  end if;
+
+  if new.menu_item_id is null then
+    if public.tf_is_manager(new.restaurant_id) then
+      return new;
+    end if;
+    raise exception 'Producto no válido' using errcode = '22023';
+  end if;
+  select * into v_item from public.menu_items m where m.id = new.menu_item_id and m.restaurant_id = new.restaurant_id;
+  if v_item.id is null or (tg_op = 'INSERT' and not v_item.active) then
+    raise exception 'Producto no disponible' using errcode = 'P0002';
+  end if;
+  if jsonb_typeof(v_picks) <> 'array' then
+    raise exception 'Opciones no válidas' using errcode = '22023';
+  end if;
+
+  for v_group in select g from jsonb_array_elements(v_item.modifier_groups) g loop
+    v_n := 0;
+    for v_opt in select o from jsonb_array_elements(coalesce(v_group -> 'options', '[]')) o loop
+      if exists (select 1 from jsonb_array_elements(v_picks) p
+                  where p ->> 'groupId' = v_group ->> 'id' and p ->> 'optionId' = v_opt ->> 'id') then
+        v_n := v_n + 1;
+        v_extra := v_extra + coalesce((v_opt ->> 'priceCents')::integer, 0);
+        v_mods := v_mods || jsonb_build_array(jsonb_build_object(
+          'groupId', v_group ->> 'id', 'optionId', v_opt ->> 'id', 'groupName', v_group ->> 'name',
+          'name', v_opt ->> 'name', 'priceCents', coalesce((v_opt ->> 'priceCents')::integer, 0)));
+      end if;
+    end loop;
+    if v_n < coalesce((v_group ->> 'min')::integer, 0) or v_n > coalesce((v_group ->> 'max')::integer, 1) then
+      raise exception 'Elige las opciones de «%» (%)', v_item.name, v_group ->> 'name' using errcode = '22023';
+    end if;
+  end loop;
+  if jsonb_array_length(v_mods) <> jsonb_array_length(v_picks) then
+    raise exception 'Opción no válida para «%»', v_item.name using errcode = '22023';
+  end if;
+
+  new.title := v_item.name;
+  new.unit_price_cents := v_item.price_cents + v_extra;
+  new.station := v_item.station;
+  new.allergens := v_item.allergens;
+  new.modifiers := v_mods;
+  return new;
+end;
+$$;
+create trigger tf_order_items_price before insert or update on public.order_items
+  for each row execute function public.tf_order_items_price();
+
+-- Descuento y lo cobrado de una comanda: solo por RPC.
+create function public.tf_orders_guard()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if auth.uid() is null or current_setting('tf.trusted', true) = 'on' then
+    return new;
+  end if;
+  if tg_op = 'INSERT' then
+    new.discount_pct := 0; new.discount_reason := null; new.discount_by_staff_id := null; new.paid_cents := 0;
+  elsif (new.discount_pct, new.discount_reason, new.discount_by_staff_id, new.paid_cents)
+        is distinct from (old.discount_pct, old.discount_reason, old.discount_by_staff_id, old.paid_cents) then
+    raise exception 'El descuento se aplica desde la app (con motivo)' using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+create trigger tf_orders_guard before insert or update on public.orders
+  for each row execute function public.tf_orders_guard();
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- 5. RLS (políticas nuevas con prefijo tf_; las existentes no se tocan)
@@ -940,9 +1074,133 @@ begin
 end;
 $$;
 
--- Cobro atómico: filas de pago (una por método, mismo checkout_id) + cierre de la comanda +
--- deshacer la unión de mesas + mesa «por limpiar». Idempotente con p_client_op_id (cola offline).
--- Devuelve el cobro agrupado (fila de tf_checkouts).
+-- ¿Puede hacer esto un gerente? Sí si la sesión es de gerente, o si se teclea un PIN de gerente
+-- (un camarero llama al encargado, que pone su PIN en ese móvil). Devuelve el staff_id que autoriza,
+-- o null si el PIN no vale: quien llama no debe lanzar error, para que el intento fallido quede registrado.
+create function public.tf_manager_ok(p_restaurant_id uuid, p_pin text)
+returns uuid
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_id uuid;
+begin
+  if p_pin is not null and p_pin <> '' then
+    select v.id into v_id from public.verify_staff_pin(p_restaurant_id, p_pin, true) v;
+    return v_id;
+  end if;
+  if public.tf_is_manager(p_restaurant_id) then
+    return '00000000-0000-0000-0000-000000000000';
+  end if;
+  raise exception 'Hace falta el PIN de un gerente' using errcode = '42501';
+end;
+$$;
+
+-- Invitar / quitar invitación / anular una línea (con motivo). Devuelve 'ok' o 'bad_pin'.
+create function public.adjust_order_line(p_line_id uuid, p_action text, p_reason text, p_manager_pin text default null)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_line public.order_items;
+  v_order public.orders;
+  v_by uuid;
+  v_reason text := btrim(coalesce(p_reason, ''));
+begin
+  select * into v_line from public.order_items i where i.id = p_line_id;
+  if v_line.id is null or not public.tf_is_member(v_line.restaurant_id) then
+    raise exception 'Línea no encontrada' using errcode = 'P0002';
+  end if;
+  if p_action not in ('comp', 'uncomp', 'void') then
+    raise exception 'Acción no válida' using errcode = '22023';
+  end if;
+  if p_action <> 'uncomp' and length(v_reason) < 3 then
+    raise exception 'Escribe el motivo' using errcode = '22023';
+  end if;
+  v_by := public.tf_manager_ok(v_line.restaurant_id, p_manager_pin);
+  if v_by is null then
+    return 'bad_pin';
+  end if;
+  select * into v_order from public.orders o where o.id = v_line.order_id for update;
+  if v_order.status <> 'open' then
+    raise exception 'La comanda ya está cerrada' using errcode = 'P0001';
+  end if;
+  if v_line.void_reason is not null then
+    raise exception 'La línea ya está anulada' using errcode = 'P0001';
+  end if;
+  if v_line.paid_qty > 0 then
+    raise exception 'Esa línea ya está cobrada en parte' using errcode = 'P0001';
+  end if;
+  if p_action = 'void' and v_line.sent_at is null then
+    raise exception 'Lo que no se ha enviado se quita sin más' using errcode = '22023';
+  end if;
+
+  perform set_config('tf.trusted', 'on', true);
+  update public.order_items set
+    comp_reason = case p_action when 'comp' then v_reason when 'uncomp' then null else comp_reason end,
+    void_reason = case when p_action = 'void' then v_reason else void_reason end,
+    voided_at = case when p_action = 'void' then now() else voided_at end,
+    adjusted_by_staff_id = nullif(v_by, '00000000-0000-0000-0000-000000000000')
+  where id = p_line_id;
+  perform set_config('tf.trusted', 'off', true);
+  return 'ok';
+end;
+$$;
+
+-- Descuento en % sobre la comanda de una mesa (con motivo). Devuelve 'ok' o 'bad_pin'.
+create function public.set_order_discount(p_table_id uuid, p_pct integer, p_reason text, p_manager_pin text default null)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_table public.tables;
+  v_order public.orders;
+  v_by uuid;
+  v_reason text := btrim(coalesce(p_reason, ''));
+begin
+  select * into v_table from public.tables t where t.id = p_table_id;
+  if v_table.id is null or not public.tf_is_member(v_table.restaurant_id) then
+    raise exception 'Mesa no encontrada' using errcode = 'P0002';
+  end if;
+  if p_pct is null or p_pct < 0 or p_pct > 100 then
+    raise exception 'Descuento no válido' using errcode = '22023';
+  end if;
+  if p_pct > 0 and length(v_reason) < 3 then
+    raise exception 'Escribe el motivo' using errcode = '22023';
+  end if;
+  v_by := public.tf_manager_ok(v_table.restaurant_id, p_manager_pin);
+  if v_by is null then
+    return 'bad_pin';
+  end if;
+  select * into v_order from public.orders o where o.table_id = p_table_id and o.status = 'open' for update;
+  if v_order.id is null then
+    raise exception 'La mesa no tiene comanda' using errcode = 'P0002';
+  end if;
+  if v_order.paid_cents > 0 then
+    raise exception 'La cuenta ya está cobrada en parte' using errcode = 'P0001';
+  end if;
+  perform set_config('tf.trusted', 'on', true);
+  update public.orders set
+    discount_pct = p_pct,
+    discount_reason = case when p_pct > 0 then v_reason end,
+    discount_by_staff_id = case when p_pct > 0 then nullif(v_by, '00000000-0000-0000-0000-000000000000') end,
+    updated_at = now()
+  where id = v_order.id;
+  perform set_config('tf.trusted', 'off', true);
+  return 'ok';
+end;
+$$;
+
+-- Cobro atómico: filas de pago (una por método, mismo checkout_id) + lo cobrado en la comanda.
+-- Sin p_parts ni p_amount_cents se cobra todo lo pendiente. Con p_parts ([{lineId, qty}]) se cobran
+-- esas unidades; con p_amount_cents, un importe (partes iguales). Cuando no queda nada: cierre de la
+-- comanda + deshacer la unión de mesas + mesa «por limpiar». Mismo cálculo que planCheckout (dominio).
+-- Idempotente con p_client_op_id (cola offline). Devuelve el cobro agrupado (fila de tf_checkouts).
 create function public.checkout_table(
   p_table_id uuid,
   p_method text,
@@ -950,7 +1208,9 @@ create function public.checkout_table(
   p_card_cents integer,
   p_cash_cents integer,
   p_staff_id uuid default null,
-  p_client_op_id text default null
+  p_client_op_id text default null,
+  p_parts jsonb default null,
+  p_amount_cents integer default null
 )
 returns jsonb
 language plpgsql
@@ -961,7 +1221,13 @@ declare
   v_table public.tables;
   v_order public.orders;
   v_shift public.cash_shifts;
-  v_subtotal integer;
+  v_gross integer;
+  v_due integer;
+  v_remaining integer;
+  v_amount integer;
+  v_part_gross integer;
+  v_closes boolean;
+  v_all_left boolean;
   v_has_kds boolean;
   v_checkout uuid := gen_random_uuid();
   v_staff uuid;
@@ -983,7 +1249,7 @@ begin
 
   select * into v_order from public.orders o
    where o.table_id = p_table_id and o.status = 'open' for update;
-  if v_order.id is null then
+  if v_order.id is null or not exists (select 1 from public.order_items i where i.order_id = v_order.id) then
     raise exception 'La mesa no tiene nada que cobrar' using errcode = 'P0001';
   end if;
 
@@ -992,13 +1258,56 @@ begin
     raise exception 'Hay productos sin enviar: envíalos o elimínalos antes de cobrar' using errcode = 'P0001';
   end if;
 
-  select coalesce(sum(i.unit_price_cents * i.qty), 0) into v_subtotal from public.order_items i where i.order_id = v_order.id;
-  if v_subtotal <= 0 then
-    raise exception 'La mesa no tiene nada que cobrar' using errcode = 'P0001';
+  select coalesce(sum(i.unit_price_cents * i.qty), 0) into v_gross from public.order_items i
+   where i.order_id = v_order.id and i.void_reason is null and i.comp_reason is null;
+  v_due := v_gross - round(v_gross * v_order.discount_pct / 100.0)::integer;
+  v_remaining := greatest(0, v_due - v_order.paid_cents);
+
+  if p_parts is null and p_amount_cents is null then
+    v_amount := v_remaining;
+    v_closes := true;
+  else
+    if v_remaining <= 0 then
+      raise exception 'No queda nada por cobrar' using errcode = 'P0001';
+    end if;
+    if p_parts is not null then
+      if jsonb_typeof(p_parts) <> 'array' or jsonb_array_length(p_parts) = 0 then
+        raise exception 'Elige qué se cobra' using errcode = '22023';
+      end if;
+      -- Unidades pedidas por línea (y) frente a las pendientes de cobrar (q).
+      if exists (
+        with y as (select (e ->> 'lineId')::uuid as line_id, sum((e ->> 'qty')::integer) as qty
+                     from jsonb_array_elements(p_parts) e group by 1)
+        select 1 from y left join public.order_items q
+          on q.id = y.line_id and q.order_id = v_order.id and q.void_reason is null and q.comp_reason is null
+         where q.id is null or y.qty <= 0 or y.qty > q.qty - q.paid_qty) then
+        raise exception 'Hay productos que no se pueden cobrar (ya cobrados o invitados)' using errcode = '22023';
+      end if;
+      with y as (select (e ->> 'lineId')::uuid as line_id, sum((e ->> 'qty')::integer) as qty
+                   from jsonb_array_elements(p_parts) e group by 1)
+      select not exists (select 1 from public.order_items q left join y on y.line_id = q.id
+                          where q.order_id = v_order.id and q.void_reason is null and q.comp_reason is null
+                            and q.qty > q.paid_qty and coalesce(y.qty, 0) <> q.qty - q.paid_qty),
+             (select coalesce(sum(q.unit_price_cents * y.qty), 0) from y join public.order_items q on q.id = y.line_id)
+        into v_all_left, v_part_gross;
+      v_amount := case when v_all_left then v_remaining
+                       else least(v_remaining, v_part_gross - round(v_part_gross * v_order.discount_pct / 100.0)::integer) end;
+      v_closes := v_amount >= v_remaining;
+    else
+      v_amount := p_amount_cents;
+      if v_amount <= 0 then
+        raise exception 'Importe no válido' using errcode = '22023';
+      end if;
+      if v_amount > v_remaining then
+        raise exception 'Es más de lo que queda por cobrar' using errcode = '22023';
+      end if;
+      v_closes := v_amount = v_remaining;
+    end if;
   end if;
+
   if p_method not in ('card', 'cash', 'mixed')
      or p_tip_cents < 0 or p_card_cents < 0 or p_cash_cents < 0
-     or p_card_cents + p_cash_cents <> v_subtotal + p_tip_cents
+     or p_card_cents + p_cash_cents <> v_amount + p_tip_cents
      or (p_method = 'card' and p_cash_cents <> 0)
      or (p_method = 'cash' and p_card_cents <> 0)
      or (p_method = 'mixed' and (p_card_cents = 0 or p_cash_cents = 0)) then
@@ -1016,18 +1325,33 @@ begin
     values (v_table.restaurant_id, v_shift.id, v_order.id, p_client_op_id, 'card', p_card_cents,
             case when v_tip_on_card then p_tip_cents else 0 end, v_checkout, v_table.label, v_staff);
   end if;
-  if p_cash_cents > 0 then
+  -- Todo invitado (0 €): queda una fila de efectivo a 0 para que el cobro conste.
+  if p_cash_cents > 0 or p_card_cents = 0 then
     insert into public.payments (restaurant_id, cash_shift_id, order_id, client_op_id, method, amount_cents, tip_cents,
                                  checkout_id, table_label, staff_id)
     values (v_table.restaurant_id, v_shift.id, v_order.id, p_client_op_id, 'cash', p_cash_cents,
             case when v_tip_on_card then 0 else p_tip_cents end, v_checkout, v_table.label, v_staff);
   end if;
 
-  update public.orders set status = 'closed', closed_at = now(), updated_at = now() where id = v_order.id;
-  delete from public.table_groups g
-   where g.restaurant_id = v_table.restaurant_id
-     and (p_table_id = any (g.member_table_ids) or g.primary_table_id = p_table_id or g.order_id = v_order.id);
-  update public.tables set status = 'cleaning' where id = p_table_id;
+  perform set_config('tf.trusted', 'on', true);
+  if v_closes then
+    update public.order_items i set paid_qty = i.qty
+     where i.order_id = v_order.id and i.void_reason is null and i.comp_reason is null;
+  elsif p_parts is not null then
+    update public.order_items i set paid_qty = i.paid_qty + y.qty
+      from (select (e ->> 'lineId')::uuid as line_id, sum((e ->> 'qty')::integer) as qty
+              from jsonb_array_elements(p_parts) e group by 1) y
+     where y.line_id = i.id and i.order_id = v_order.id;
+  end if;
+  update public.orders set paid_cents = paid_cents + v_amount, updated_at = now() where id = v_order.id;
+  if v_closes then
+    update public.orders set status = 'closed', closed_at = now(), updated_at = now() where id = v_order.id;
+    delete from public.table_groups g
+     where g.restaurant_id = v_table.restaurant_id
+       and (p_table_id = any (g.member_table_ids) or g.primary_table_id = p_table_id or g.order_id = v_order.id);
+    update public.tables set status = 'cleaning' where id = p_table_id;
+  end if;
+  perform set_config('tf.trusted', 'off', true);
 
   return (select to_jsonb(c) from public.tf_checkouts c where c.id = v_checkout);
 end;
@@ -1643,13 +1967,14 @@ declare
   f record;
   internal text[] := array['issue_activation_code', 'tf_revoke_devices_of_links', 'tf_bind_device', 'tf_device_json',
                            'tf_manager_request_json', 'tf_tables_guard', 'tf_order_items_guard', 'tf_slugify',
-                           'tf_shifts_guard'];
+                           'tf_shifts_guard', 'tf_order_items_price', 'tf_orders_guard', 'tf_manager_ok'];
   client text[] := array['tf_role', 'tf_is_member', 'tf_is_manager', 'tf_my_restaurants',
     'activate_restaurant', 'issue_activation_code', 'verify_staff_pin', 'lock_device_session', 'set_staff_pin', 'clock_staff',
     'current_shift', 'checkout_table', 'close_shift', 'delete_floor_elements', 'create_temporary_link',
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
     'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat',
-    'clock_staff_by_pin', 'correct_work_session', 'request_shift_swap', 'resolve_shift_swap'];
+    'clock_staff_by_pin', 'correct_work_session', 'request_shift_swap', 'resolve_shift_swap',
+    'adjust_order_line', 'set_order_discount'];
 begin
   for f in select p.oid::regprocedure as sig, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
             where n.nspname = 'public' and p.proname = any (internal || client) loop

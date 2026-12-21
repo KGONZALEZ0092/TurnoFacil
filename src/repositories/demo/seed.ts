@@ -1,3 +1,4 @@
+import { makeLine, makeTicket } from "../../domain/order";
 import { addDays, buildRotaShift, slotTimes, toLocalDate, weekStart, type RotaShift, type ShiftSlot } from "../../domain/rota";
 import type {
   BoundDevice,
@@ -140,13 +141,13 @@ function demoPastOrders(now: number, currentShiftId: string): { tickets: Ticket[
     const openedAt = minutesAgo(o.minAgo + 50, now);
     const lines = o.items.map(([menuId, qty], j) => {
       const [name, priceCents, station] = DEMO_PRICES[menuId];
-      return { id: `hl${i}_${j}`, menuItemId: menuId, name, priceCents, qty, station, note: null, status: "ready" as const, sentAt: openedAt, readyAt: openedAt };
+      return makeLine({ id: `hl${i}_${j}`, menuItemId: menuId, name, priceCents, qty, station, status: "ready", sentAt: openedAt, readyAt: minutesAgo(o.minAgo + 35 - ((i + j) % 4) * 4, now), servedAt: openedAt });
     });
     const subtotalCents = lines.reduce((a, l) => a + l.priceCents * l.qty, 0);
     const totalCents = subtotalCents + o.tip;
     const cardCents = o.method === "card" ? totalCents : o.method === "mixed" ? Math.min(o.card ?? 0, totalCents) : 0;
     const shiftId = o.minAgo < 8 * 60 ? currentShiftId : `shift-prev-${Math.floor(o.minAgo / (60 * 24))}`;
-    tickets.push({ id: `tk-h${i}`, tableId: "", waiterStaffId: o.staff, openedAt, lastSentAt: openedAt, lines });
+    tickets.push(makeTicket({ id: `tk-h${i}`, tableId: "", waiterStaffId: o.staff, openedAt, lastSentAt: openedAt, lines, guests: 1 + ((i * 3) % 4) }));
     payments.push({
       id: `pay_${i + 1}`, shiftId, ticketId: `tk-h${i}`, tableLabel: o.table, method: o.method, subtotalCents, tipCents: o.tip,
       cardCents, cashCents: totalCents - cardCents, totalCents, staffId: o.staff, paidAt,
@@ -154,6 +155,14 @@ function demoPastOrders(now: number, currentShiftId: string): { tickets: Ticket[
   });
   return { tickets, payments };
 }
+
+/** Producto de la carta con los campos opcionales por defecto. */
+const menuItem = (m: Omit<MenuItem, "allergens" | "modifierGroups" | "course"> & Partial<Pick<MenuItem, "allergens" | "modifierGroups" | "course">>): MenuItem => ({
+  allergens: [],
+  modifierGroups: [],
+  course: m.category === "tapas" ? 1 : m.category === "food" ? 2 : null,
+  ...m,
+});
 
 export function createDemoState(now: number = Date.now()): DemoState {
   const { rota, history } = demoRotaAndHistory(now);
@@ -193,42 +202,66 @@ export function createDemoState(now: number = Date.now()): DemoState {
     ],
     groups: [],
     menu: [
-      { id: "d1", name: "Caña Estrella", category: "drinks", priceCents: 260, station: "bar", active: true, sortOrder: 0 },
-      { id: "d2", name: "Copa Rioja", category: "drinks", priceCents: 380, station: "bar", active: true, sortOrder: 1 },
-      { id: "d3", name: "Refresco", category: "drinks", priceCents: 280, station: "bar", active: true, sortOrder: 2 },
-      { id: "d4", name: "Café Solo", category: "drinks", priceCents: 160, station: "bar", active: true, sortOrder: 3 },
-      { id: "f1", name: "Patatas Bravas", category: "tapas", priceCents: 750, station: "kitchen", active: true, sortOrder: 0 },
-      { id: "f2", name: "Croquetas (6u)", category: "tapas", priceCents: 900, station: "kitchen", active: true, sortOrder: 1 },
-      { id: "f3", name: "Tortilla Española", category: "food", priceCents: 650, station: "kitchen", active: true, sortOrder: 0 },
-      { id: "f4", name: "Pulpo a la Gallega", category: "food", priceCents: 1650, station: "kitchen", active: true, sortOrder: 1 },
+      menuItem({
+        id: "d1", name: "Caña Estrella", category: "drinks", priceCents: 260, station: "bar", active: true, sortOrder: 0, allergens: ["gluten"],
+        modifierGroups: [{ id: "g-size", name: "Tamaño", min: 0, max: 1, options: [{ id: "o-doble", name: "Doble", priceCents: 120 }, { id: "o-jarra", name: "Jarra", priceCents: 240 }] }],
+      }),
+      menuItem({ id: "d2", name: "Copa Rioja", category: "drinks", priceCents: 380, station: "bar", active: true, sortOrder: 1, allergens: ["sulphites"] }),
+      menuItem({ id: "d3", name: "Refresco", category: "drinks", priceCents: 280, station: "bar", active: true, sortOrder: 2 }),
+      menuItem({
+        id: "d4", name: "Café Solo", category: "drinks", priceCents: 160, station: "bar", active: true, sortOrder: 3,
+        modifierGroups: [{ id: "g-milk", name: "Leche", min: 0, max: 1, options: [{ id: "o-cortado", name: "Cortado", priceCents: 20 }, { id: "o-avena", name: "Bebida de avena", priceCents: 40 }] }],
+      }),
+      menuItem({ id: "f1", name: "Patatas Bravas", category: "tapas", priceCents: 750, station: "kitchen", active: true, sortOrder: 0, allergens: ["eggs", "mustard"] }),
+      menuItem({ id: "f2", name: "Croquetas (6u)", category: "tapas", priceCents: 900, station: "kitchen", active: true, sortOrder: 1, allergens: ["gluten", "milk", "eggs"] }),
+      menuItem({
+        id: "f3", name: "Tortilla Española", category: "food", priceCents: 650, station: "kitchen", active: true, sortOrder: 0, allergens: ["eggs"],
+        modifierGroups: [{ id: "g-tortilla", name: "Punto", min: 1, max: 1, options: [{ id: "o-jugosa", name: "Jugosa", priceCents: 0 }, { id: "o-cuajada", name: "Cuajada", priceCents: 0 }] }],
+      }),
+      menuItem({ id: "f4", name: "Pulpo a la Gallega", category: "food", priceCents: 1650, station: "kitchen", active: true, sortOrder: 1, allergens: ["molluscs"] }),
+      menuItem({
+        id: "f5", name: "Hamburguesa de la casa", category: "food", priceCents: 1290, station: "kitchen", active: true, sortOrder: 2,
+        allergens: ["gluten", "milk", "eggs", "sesame", "mustard"],
+        modifierGroups: [
+          { id: "g-punto", name: "Punto", min: 1, max: 1, options: [{ id: "o-poco", name: "Poco hecha", priceCents: 0 }, { id: "o-punto", name: "Al punto", priceCents: 0 }, { id: "o-hecha", name: "Muy hecha", priceCents: 0 }] },
+          { id: "g-extras", name: "Extras", min: 0, max: 3, options: [{ id: "o-queso", name: "Queso", priceCents: 100 }, { id: "o-bacon", name: "Bacon", priceCents: 150 }, { id: "o-huevo", name: "Huevo", priceCents: 120 }] },
+        ],
+      }),
+      menuItem({ id: "f6", name: "Tarta de queso", category: "food", priceCents: 550, station: "kitchen", active: true, sortOrder: 3, allergens: ["milk", "eggs", "gluten"], course: 3 }),
     ],
     tickets: [
-      {
-        id: "tk-m1", tableId: "m1", waiterStaffId: "s1", openedAt: minutesAgo(25, now), lastSentAt: minutesAgo(18, now),
+      makeTicket({
+        id: "tk-m1", tableId: "m1", waiterStaffId: "s1", openedAt: minutesAgo(25, now), lastSentAt: minutesAgo(18, now), guests: 3,
         lines: [
-          { id: "l1", menuItemId: "d1", name: "Caña Estrella", priceCents: 260, qty: 2, station: "bar", note: null, status: "sent", sentAt: minutesAgo(18, now), readyAt: null },
-          { id: "l2", menuItemId: "f1", name: "Patatas Bravas", priceCents: 750, qty: 1, station: "kitchen", note: null, status: "sent", sentAt: minutesAgo(18, now), readyAt: null },
+          makeLine({ id: "l1", menuItemId: "d1", name: "Caña Estrella", priceCents: 260, qty: 2, station: "bar", status: "sent", sentAt: minutesAgo(18, now), allergens: ["gluten"] }),
+          makeLine({ id: "l2", menuItemId: "f1", name: "Patatas Bravas", priceCents: 750, qty: 1, station: "kitchen", status: "sent", sentAt: minutesAgo(18, now), allergens: ["eggs", "mustard"], course: 1 }),
+          // Segundo retenido: no sale en cocina hasta «Marchar segundos».
+          makeLine({ id: "l7", menuItemId: "f4", name: "Pulpo a la Gallega", priceCents: 1650, qty: 1, station: "kitchen", status: "sent", sentAt: minutesAgo(18, now), firedAt: null, allergens: ["molluscs"], course: 2 }),
         ],
-      },
-      {
-        id: "tk-m2", tableId: "m2", waiterStaffId: "s1", openedAt: minutesAgo(40, now), lastSentAt: minutesAgo(9, now),
+      }),
+      makeTicket({
+        id: "tk-m2", tableId: "m2", waiterStaffId: "s1", openedAt: minutesAgo(40, now), lastSentAt: minutesAgo(9, now), guests: 4,
         lines: [
-          { id: "l3", menuItemId: "d2", name: "Copa Rioja", priceCents: 380, qty: 3, station: "bar", note: null, status: "ready", sentAt: minutesAgo(9, now), readyAt: minutesAgo(2, now) },
-          { id: "l4", menuItemId: "f2", name: "Croquetas (6u)", priceCents: 900, qty: 1, station: "kitchen", note: null, status: "sent", sentAt: minutesAgo(9, now), readyAt: null },
+          makeLine({ id: "l3", menuItemId: "d2", name: "Copa Rioja", priceCents: 380, qty: 3, station: "bar", status: "ready", sentAt: minutesAgo(9, now), readyAt: minutesAgo(2, now), allergens: ["sulphites"] }),
+          makeLine({ id: "l4", menuItemId: "f2", name: "Croquetas (6u)", priceCents: 900, qty: 1, station: "kitchen", status: "sent", sentAt: minutesAgo(9, now), allergens: ["gluten", "milk", "eggs"], course: 1 }),
         ],
-      },
-      {
-        id: "tk-b1", tableId: "b1", waiterStaffId: "s3", openedAt: minutesAgo(20, now), lastSentAt: minutesAgo(14, now),
+      }),
+      makeTicket({
+        id: "tk-b1", tableId: "b1", waiterStaffId: "s3", openedAt: minutesAgo(20, now), lastSentAt: minutesAgo(14, now), guests: 2,
         lines: [
-          { id: "l5", menuItemId: "d4", name: "Café Solo", priceCents: 160, qty: 2, station: "bar", note: null, status: "sent", sentAt: minutesAgo(14, now), readyAt: null },
+          makeLine({ id: "l5", menuItemId: "d4", name: "Café Solo", priceCents: 160, qty: 2, station: "bar", status: "sent", sentAt: minutesAgo(14, now) }),
         ],
-      },
-      {
-        id: "tk-t1", tableId: "t1", waiterStaffId: "s3", openedAt: minutesAgo(10, now), lastSentAt: minutesAgo(5, now),
+      }),
+      makeTicket({
+        id: "tk-t1", tableId: "t1", waiterStaffId: "s3", openedAt: minutesAgo(10, now), lastSentAt: minutesAgo(5, now), guests: 2,
         lines: [
-          { id: "l6", menuItemId: "f3", name: "Tortilla Española", priceCents: 650, qty: 1, station: "kitchen", note: "poco hecha", status: "sent", sentAt: minutesAgo(5, now), readyAt: null },
+          makeLine({
+            id: "l6", menuItemId: "f3", name: "Tortilla Española", priceCents: 650, qty: 1, station: "kitchen", note: "sin cebolla", status: "sent",
+            sentAt: minutesAgo(5, now), allergens: ["eggs"], course: 1,
+            modifiers: [{ groupId: "g-tortilla", optionId: "o-jugosa", groupName: "Punto", name: "Jugosa", priceCents: 0 }],
+          }),
         ],
-      },
+      }),
     ],
     shift,
     closedShifts: [],
@@ -309,11 +342,11 @@ export function createNewRestaurantState(input: {
     ],
     groups: [],
     menu: [
-      { id: "d1", name: "Caña", category: "drinks", priceCents: 250, station: "bar", active: true, sortOrder: 0 },
-      { id: "d2", name: "Agua", category: "drinks", priceCents: 180, station: "bar", active: true, sortOrder: 1 },
-      { id: "d3", name: "Café", category: "drinks", priceCents: 150, station: "bar", active: true, sortOrder: 2 },
-      { id: "f1", name: "Ración de ejemplo", category: "tapas", priceCents: 800, station: "kitchen", active: true, sortOrder: 0 },
-      { id: "f2", name: "Plato de ejemplo", category: "food", priceCents: 1200, station: "kitchen", active: true, sortOrder: 0 },
+      menuItem({ id: "d1", name: "Caña", category: "drinks", priceCents: 250, station: "bar", active: true, sortOrder: 0 }),
+      menuItem({ id: "d2", name: "Agua", category: "drinks", priceCents: 180, station: "bar", active: true, sortOrder: 1 }),
+      menuItem({ id: "d3", name: "Café", category: "drinks", priceCents: 150, station: "bar", active: true, sortOrder: 2 }),
+      menuItem({ id: "f1", name: "Ración de ejemplo", category: "tapas", priceCents: 800, station: "kitchen", active: true, sortOrder: 0 }),
+      menuItem({ id: "f2", name: "Plato de ejemplo", category: "food", priceCents: 1200, station: "kitchen", active: true, sortOrder: 0 }),
     ],
     tickets: [],
     closedTickets: [],

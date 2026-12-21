@@ -3,6 +3,7 @@ import type {
   CashSummary,
   ClockAction,
   FloorElement,
+  Course,
   Id,
   IsoDateTime,
   MenuItem,
@@ -15,7 +16,17 @@ import type {
   TicketLine,
   TimeEntry,
 } from "../../domain/types";
-import { RepositoryError, type ChangeListener, type ChangedEntity, type CheckoutInput, type Repository } from "../Repository";
+import {
+  RepositoryError,
+  type AddLineOptions,
+  type ChangeListener,
+  type ChangedEntity,
+  type CheckoutInput,
+  type LineAdjustment,
+  type Repository,
+} from "../Repository";
+import { MAX_GUESTS, resolveModifiers, sameModifiers, type ModifierPick } from "../../domain/menu";
+import { firesOnSend, isHeld, makeLine, makeTicket, planCheckout } from "../../domain/order";
 
 /**
  * Cola offline para el servicio en sala (terrazas con WiFi irregular).
@@ -72,7 +83,14 @@ export function memoryStorage(): OfflineStorage {
 type OpBase = { id: string; createdAt: IsoDateTime; label: string };
 export type QueuedOp = OpBase &
   (
-    | { kind: "addLine"; tableId: Id; menuItemId: Id; note: string | null; staffId?: Id; qty: number; localLineId: Id | null }
+    | {
+        kind: "addLine"; tableId: Id; menuItemId: Id; note: string | null; staffId?: Id; qty: number; localLineId: Id | null;
+        modifiers?: ModifierPick[]; course?: Course | null;
+      }
+    | { kind: "setLineCourse"; lineId: Id; course: Course | null }
+    | { kind: "fireCourse"; tableId: Id; course: Course }
+    | { kind: "markLineServed"; lineId: Id }
+    | { kind: "setGuests"; tableId: Id; guests: number | null }
     | { kind: "setDraftLineQty"; lineId: Id; qty: number }
     | { kind: "sendDraftLines"; tableId: Id }
     | { kind: "markLineReady"; lineId: Id }
@@ -448,31 +466,34 @@ export class OfflineRepository implements Repository {
     return true;
   }
 
-  addLine(tableId: Id, menuItemId: Id, opts: { note?: string; staffId?: Id } = {}): Promise<Ticket> {
+  addLine(tableId: Id, menuItemId: Id, opts: AddLineOptions = {}): Promise<Ticket> {
     return this.mutate(
       () => this.inner.addLine(tableId, menuItemId, opts),
       () => {
         const item = this.findMenuItem(menuItemId);
         if (!item || !item.active) throw new RepositoryError("network", "Sin conexión: este producto no está guardado en el dispositivo");
+        const resolved = resolveModifiers(item, opts.modifiers ?? []);
+        if (!resolved.ok) throw new RepositoryError("invalid", resolved.error);
+        const course = opts.course === undefined ? item.course : opts.course;
         const note = opts.note?.trim() || null;
-        const ticket: Ticket = clone(this.findTicket(tableId)) ?? {
-          id: this.newId(), tableId, waiterStaffId: opts.staffId ?? null, openedAt: this.nowIso(), lastSentAt: null, lines: [],
-        };
-        const existing = ticket.lines.find((l) => l.status === "draft" && l.menuItemId === item.id && l.note === note);
+        const ticket: Ticket =
+          clone(this.findTicket(tableId)) ?? makeTicket({ id: this.newId(), tableId, waiterStaffId: opts.staffId ?? null, openedAt: this.nowIso() });
+        const existing = ticket.lines.find(
+          (l) => l.status === "draft" && l.menuItemId === item.id && l.note === note && l.course === course && sameModifiers(l.modifiers, resolved.modifiers),
+        );
         let op: NewOp | null = null;
         const label = `${item.name} en ${this.tableLabel(tableId)}`;
+        const base = { kind: "addLine" as const, label, tableId, menuItemId, note, staffId: opts.staffId, qty: 1, modifiers: opts.modifiers, course: opts.course };
         if (existing) {
           existing.qty += 1;
-          if (!(isLocal(existing.id) && this.addQueuedQty(existing.id, 1))) {
-            op = { kind: "addLine", label, tableId, menuItemId, note, staffId: opts.staffId, qty: 1, localLineId: null };
-          }
+          if (!(isLocal(existing.id) && this.addQueuedQty(existing.id, 1))) op = { ...base, localLineId: null };
         } else {
-          const line: TicketLine = {
-            id: this.newId(), menuItemId: item.id, name: item.name, priceCents: item.priceCents, qty: 1,
-            station: item.station, note, status: "draft", sentAt: null, readyAt: null,
-          };
+          const line = makeLine({
+            id: this.newId(), menuItemId: item.id, name: item.name, priceCents: resolved.unitPriceCents, qty: 1, station: item.station,
+            note, status: "draft", allergens: [...item.allergens], modifiers: resolved.modifiers, course,
+          });
           ticket.lines.push(line);
-          op = { kind: "addLine", label, tableId, menuItemId, note, staffId: opts.staffId, qty: 1, localLineId: line.id };
+          op = { ...base, localLineId: line.id };
         }
         this.putTicket(tableId, ticket);
         this.setFloorStatus(tableId, "occupied", ["free", "cleaning"]);
@@ -480,6 +501,77 @@ export class OfflineRepository implements Repository {
       },
     );
   }
+
+  /** Cambia una línea de la comanda guardada (para las operaciones de servicio sin conexión). */
+  private patchLine(lineId: Id, fn: (l: TicketLine) => TicketLine | null): Ticket {
+    const ticket = clone(this.findTicketByLine(lineId));
+    const line = ticket?.lines.find((l) => l.id === lineId);
+    if (!ticket || !line) throw new RepositoryError("not_found", "Línea no encontrada");
+    const next = fn(line);
+    if (next) ticket.lines = ticket.lines.map((l) => (l.id === lineId ? next : l));
+    this.putTicket(ticket.tableId, ticket);
+    return ticket;
+  }
+
+  setLineCourse(lineId: Id, course: Course | null): Promise<Ticket> {
+    return this.mutate(
+      () => this.inner.setLineCourse(this.idMap[lineId] ?? lineId, course),
+      () => {
+        const ticket = this.patchLine(lineId, (l) => {
+          if (l.status !== "draft") throw new RepositoryError("conflict", "La línea ya se envió a barra/cocina");
+          return { ...l, course };
+        });
+        return { result: ticket, op: { kind: "setLineCourse", label: "Cambiar tiempo", lineId, course }, changed: ["tickets"] };
+      },
+    );
+  }
+
+  fireCourse(tableId: Id, course: Course): Promise<Ticket> {
+    return this.mutate(
+      () => this.inner.fireCourse(tableId, course),
+      () => {
+        const ticket = clone(this.findTicket(tableId));
+        if (!ticket || !ticket.lines.some((l) => isHeld(l) && l.course === course)) {
+          throw new RepositoryError("invalid", "No hay nada esperando de ese tiempo");
+        }
+        const at = this.nowIso();
+        ticket.lines = ticket.lines.map((l) => (isHeld(l) && l.course === course ? { ...l, firedAt: at } : l));
+        this.putTicket(tableId, ticket);
+        return { result: ticket, op: { kind: "fireCourse", label: `Marchar en ${this.tableLabel(tableId)}`, tableId, course }, changed: ["tickets"] };
+      },
+    );
+  }
+
+  markLineServed(lineId: Id): Promise<void> {
+    return this.mutate(
+      () => this.inner.markLineServed(this.idMap[lineId] ?? lineId),
+      () => {
+        this.patchLine(lineId, (l) => ({ ...l, servedAt: this.nowIso() }));
+        return { result: undefined, op: { kind: "markLineServed", label: "Servido", lineId }, changed: ["tickets"] };
+      },
+    );
+  }
+
+  setGuests(tableId: Id, guests: number | null): Promise<Ticket> {
+    return this.mutate(
+      () => this.inner.setGuests(tableId, guests),
+      () => {
+        if (guests !== null && (!Number.isInteger(guests) || guests < 1 || guests > MAX_GUESTS)) {
+          throw new RepositoryError("invalid", "Número de comensales no válido");
+        }
+        const ticket: Ticket = clone(this.findTicket(tableId)) ?? makeTicket({ id: this.newId(), tableId, openedAt: this.nowIso() });
+        ticket.guests = guests;
+        this.putTicket(tableId, ticket);
+        this.setFloorStatus(tableId, "occupied", ["free", "cleaning"]);
+        return { result: ticket, op: { kind: "setGuests", label: `Comensales de ${this.tableLabel(tableId)}`, tableId, guests }, changed: ["tickets", "floor"] };
+      },
+    );
+  }
+
+  // Invitar, anular y descontar: cosa del gerente, con conexión (queda registrado en el servidor).
+  adjustLine: Repository["adjustLine"] = (input: LineAdjustment) =>
+    this.inner.adjustLine({ ...input, lineId: this.idMap[input.lineId] ?? input.lineId });
+  setDiscount: Repository["setDiscount"] = (input) => this.inner.setDiscount(input);
 
   setDraftLineQty(lineId: Id, qty: number): Promise<Ticket> {
     return this.mutate(
@@ -509,7 +601,9 @@ export class OfflineRepository implements Repository {
         const hasKds = this.cached<Restaurant>("getRestaurant")?.hasKitchenDisplay ?? true;
         const at = this.nowIso();
         ticket.lines = ticket.lines.map((l) =>
-          l.status === "draft" ? { ...l, status: hasKds ? "sent" : "ready", sentAt: at, readyAt: hasKds ? null : at } : l,
+          l.status === "draft"
+            ? { ...l, status: hasKds ? "sent" : "ready", sentAt: at, firedAt: !hasKds || firesOnSend(l.course) ? at : null, readyAt: hasKds ? null : at }
+            : l,
         );
         ticket.lastSentAt = at;
         this.putTicket(tableId, ticket);
@@ -570,25 +664,37 @@ export class OfflineRepository implements Repository {
           throw new RepositoryError("conflict", "Hay productos sin enviar: envíalos o elimínalos antes de cobrar");
         }
         const tipCents = Math.max(0, Math.round(input.tipCents));
-        const subtotalCents = linesSubtotal(ticket.lines);
+        const plan = planCheckout(ticket, input.part);
+        if (!plan.ok) throw new RepositoryError("invalid", plan.error);
+        const subtotalCents = plan.amountCents;
         const s = computeSettlement({ method: input.method, subtotalCents, tipCents, cardCents: input.cardCents, cashGivenCents: input.cashGivenCents });
-        if (!s.settled) throw new RepositoryError("invalid", "El cobro no está completo");
+        if (!s.settled && subtotalCents > 0) throw new RepositoryError("invalid", "El cobro no está completo");
         const label = this.tableLabel(input.tableId);
         const payment: Payment = {
           id: this.newId(), shiftId: this.cached<Shift>("getCurrentShift")?.id ?? "", ticketId: ticket.id, tableLabel: label,
           method: input.method, subtotalCents, tipCents, cardCents: s.cardCents, cashCents: s.cashCents, totalCents: s.totalCents,
           staffId: input.staffId ?? ticket.waiterStaffId, paidAt: this.nowIso(),
         };
-        this.putTicket(input.tableId, null);
-        this.setFloorStatus(input.tableId, "cleaning");
-        this.updateAll<TableGroup[]>("listTableGroups", (gs) => gs.filter((g) => !g.memberIds.includes(input.tableId)));
+        if (plan.closes) {
+          this.putTicket(input.tableId, null);
+          this.setFloorStatus(input.tableId, "cleaning");
+          this.updateAll<TableGroup[]>("listTableGroups", (gs) => gs.filter((g) => !g.memberIds.includes(input.tableId)));
+        } else {
+          const next = clone(ticket);
+          next.paidCents += subtotalCents;
+          next.lines = next.lines.map((l) => {
+            const paid = plan.lines.filter((p) => p.lineId === l.id).reduce((a, p) => a + p.qty, 0);
+            return paid ? { ...l, paidQty: l.paidQty + paid } : l;
+          });
+          this.putTicket(input.tableId, next);
+        }
         this.updateAll<Payment[]>("listShiftPayments", (ps) => [payment, ...ps]);
         const added = summarizePayments([payment]);
         this.updateAll<CashSummary>("getCashSummary", (c) => ({
           cashCents: c.cashCents + added.cashCents,
           cardCents: c.cardCents + added.cardCents,
           tipsCents: c.tipsCents + added.tipsCents,
-          closedTables: c.closedTables + added.closedTables,
+          closedTables: c.closedTables + (plan.closes ? 1 : 0),
         }));
         return {
           result: payment,
@@ -666,14 +772,38 @@ export class OfflineRepository implements Repository {
     const map = (id: Id) => this.idMap[id] ?? id;
     switch (op.kind) {
       case "addLine": {
-        const ticket = await this.inner.addLine(op.tableId, op.menuItemId, { note: op.note ?? undefined, staffId: op.staffId });
-        const line = ticket.lines.find((l) => l.status === "draft" && l.menuItemId === op.menuItemId && l.note === op.note);
+        const ticket = await this.inner.addLine(op.tableId, op.menuItemId, {
+          note: op.note ?? undefined, staffId: op.staffId, modifiers: op.modifiers, course: op.course,
+        });
+        const picked = (op.modifiers ?? []).map((m) => m.optionId).sort().join("|");
+        const line = ticket.lines.find(
+          (l) =>
+            l.status === "draft" && l.menuItemId === op.menuItemId && l.note === op.note &&
+            (op.course === undefined || l.course === op.course) && l.modifiers.map((m) => m.optionId).sort().join("|") === picked,
+        );
         if (line && op.localLineId) this.idMap[op.localLineId] = line.id;
         if (line && op.qty > 1) await this.inner.setDraftLineQty(line.id, line.qty + op.qty - 1);
         return;
       }
       case "setDraftLineQty":
         await this.inner.setDraftLineQty(map(op.lineId), op.qty);
+        return;
+      case "setLineCourse":
+        await this.inner.setLineCourse(map(op.lineId), op.course);
+        return;
+      case "fireCourse":
+        try {
+          await this.inner.fireCourse(op.tableId, op.course);
+        } catch (err) {
+          // Ya lo marchó otro dispositivo.
+          if (!(err instanceof RepositoryError && err.code === "invalid")) throw err;
+        }
+        return;
+      case "markLineServed":
+        await this.inner.markLineServed(map(op.lineId));
+        return;
+      case "setGuests":
+        await this.inner.setGuests(op.tableId, op.guests);
         return;
       case "sendDraftLines":
         try {

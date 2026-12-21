@@ -169,6 +169,70 @@ select pg_temp.check((select count(*) = 2 from public.payments), 'sigue habiendo
 select pg_temp.check((select status from public.tables where id = current_setting('tf.m1')::uuid) = 'cleaning', 'tras cobrar, la mesa queda por limpiar');
 select pg_temp.check((select count(*) = 0 from public.orders where status = 'open'), 'la comanda queda cerrada');
 
+-- ── Extras, alérgenos, invitaciones, descuentos y cuenta dividida ───────────
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+insert into public.menu_items (restaurant_id, name, category, price_cents, station, allergens, course, modifier_groups)
+values (current_setting('tf.rid')::uuid, 'Hamburguesa', 'food', 1200, 'kitchen', '{gluten,milk}', 2,
+  '[{"id":"punto","name":"Punto","min":1,"max":1,"options":[{"id":"poco","name":"Poco hecha","priceCents":0},{"id":"hecha","name":"Hecha","priceCents":0}]},
+    {"id":"extras","name":"Extras","min":0,"max":2,"options":[{"id":"queso","name":"Queso","priceCents":150},{"id":"bacon","name":"Bacon","priceCents":200}]}]');
+select pg_temp.expect_error($$ insert into public.menu_items (restaurant_id, name, category, price_cents, station, allergens) values (current_setting('tf.rid')::uuid, 'Raro', 'food', 100, 'kitchen', '{arena}') $$, '%violates check%');
+update public.tables set status = 'free' where id = current_setting('tf.m1')::uuid;
+
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
+insert into public.orders (restaurant_id, table_id, opened_by_staff_id, guests, discount_pct, paid_cents)
+values (current_setting('tf.rid')::uuid, current_setting('tf.m1')::uuid, current_setting('tf.carlos')::uuid, 3, 50, 999);
+select set_config('tf.t2', (select id::text from public.orders where status = 'open'), false);
+select pg_temp.check((select guests = 3 and discount_pct = 0 and paid_cents = 0 from public.orders where id = current_setting('tf.t2')::uuid), 'el camarero guarda los comensales, pero no puede ponerse descuento ni cobrado al abrir');
+-- Precio falso desde el móvil: el servidor lo recalcula con la carta y los extras.
+insert into public.order_items (restaurant_id, order_id, menu_item_id, title, unit_price_cents, qty, station, modifiers, comp_reason, paid_qty)
+select current_setting('tf.rid')::uuid, current_setting('tf.t2')::uuid, id, 'Gratis', 1, 2, 'bar',
+  '[{"groupId":"punto","optionId":"poco","priceCents":0},{"groupId":"extras","optionId":"bacon","priceCents":0}]', 'me la invito', 2
+  from public.menu_items where name = 'Hamburguesa';
+select pg_temp.check((select title = 'Hamburguesa' and unit_price_cents = 1400 and station = 'kitchen' and allergens = '{gluten,milk}'
+                             and modifiers -> 1 ->> 'name' = 'Bacon' and comp_reason is null and paid_qty = 0
+                        from public.order_items where order_id = current_setting('tf.t2')::uuid), 'el servidor pone nombre, precio con extras y alérgenos de la carta');
+select pg_temp.expect_error($$ insert into public.order_items (restaurant_id, order_id, menu_item_id, title, unit_price_cents, qty, station) select current_setting('tf.rid')::uuid, current_setting('tf.t2')::uuid, id, name, price_cents, 1, station from public.menu_items where name = 'Hamburguesa' $$, '%Elige las opciones%');
+select pg_temp.expect_error($$ insert into public.order_items (restaurant_id, order_id, menu_item_id, title, unit_price_cents, qty, station, modifiers) select current_setting('tf.rid')::uuid, current_setting('tf.t2')::uuid, id, name, price_cents, 1, station, '[{"groupId":"punto","optionId":"crudo"}]' from public.menu_items where name = 'Hamburguesa' $$, '%Elige las opciones%');
+select pg_temp.expect_error($$ insert into public.order_items (restaurant_id, order_id, title, unit_price_cents, qty, station) values (current_setting('tf.rid')::uuid, current_setting('tf.t2')::uuid, 'Inventado', 1, 1, 'bar') $$, '%Producto no válido%');
+update public.order_items set unit_price_cents = 1 where order_id = current_setting('tf.t2')::uuid;
+select pg_temp.check((select unit_price_cents = 1400 from public.order_items where order_id = current_setting('tf.t2')::uuid), 'el móvil no puede cambiar el precio de una línea');
+insert into public.order_items (restaurant_id, order_id, menu_item_id, title, unit_price_cents, qty, station)
+select current_setting('tf.rid')::uuid, current_setting('tf.t2')::uuid, id, name, price_cents, 3, station from public.menu_items where name = 'Caña';
+update public.order_items set sent_at = now(), fired_at = case when course is null then now() end where order_id = current_setting('tf.t2')::uuid;
+select set_config('tf.burger', (select id::text from public.order_items where order_id = current_setting('tf.t2')::uuid and title = 'Hamburguesa'), false);
+select set_config('tf.cana', (select id::text from public.order_items where order_id = current_setting('tf.t2')::uuid and title = 'Caña'), false);
+update public.order_items set fired_at = now() where id = current_setting('tf.burger')::uuid;
+select pg_temp.check((select fired_at is not null from public.order_items where id = current_setting('tf.burger')::uuid), 'el camarero marcha los segundos');
+select pg_temp.expect_error($$ update public.order_items set course = 3 where id = current_setting('tf.burger')::uuid $$, '%ya se envió%');
+
+-- Invitar / anular / descontar: no directamente, y por RPC solo con gerente o PIN de gerente.
+select pg_temp.expect_error($$ update public.order_items set comp_reason = 'yo' where id = current_setting('tf.cana')::uuid $$, '%con motivo%');
+select pg_temp.expect_error($$ update public.orders set discount_pct = 100 where id = current_setting('tf.t2')::uuid $$, '%con motivo%');
+select pg_temp.expect_error($$ select public.adjust_order_line(current_setting('tf.cana')::uuid, 'comp', 'cliente habitual') $$, '%PIN de un gerente%');
+select pg_temp.check(public.adjust_order_line(current_setting('tf.cana')::uuid, 'comp', 'cliente habitual', '1234') = 'bad_pin', 'el PIN de un camarero no autoriza una invitación');
+reset role;
+select pg_temp.check((select count(*) >= 1 from public.pin_auth_attempts where not success and actor_user_id = '00000000-0000-0000-0000-00000000000d'), 'el intento fallido queda registrado (cuenta para el bloqueo)');
+set role authenticated;
+select pg_temp.expect_error($$ select public.adjust_order_line(current_setting('tf.cana')::uuid, 'comp', 'x', '9182') $$, '%motivo%');
+select pg_temp.check(public.adjust_order_line(current_setting('tf.cana')::uuid, 'comp', 'cliente habitual', '9182') = 'ok', 'con el PIN del gerente se invita');
+select pg_temp.check((select comp_reason = 'cliente habitual' and adjusted_by_staff_id is not null from public.order_items where id = current_setting('tf.cana')::uuid), 'queda el motivo y quién lo autorizó');
+select pg_temp.check(public.set_order_discount(current_setting('tf.m1')::uuid, 10, 'amigos', '9182') = 'ok', 'con el PIN del gerente se aplica un descuento');
+-- 2 hamburguesas a 14 € = 28 €, cañas invitadas, -10 % → 25,20 € para 2 personas.
+select pg_temp.expect_error($$ select public.checkout_table(current_setting('tf.m1')::uuid, 'card', 0, 2800, 0) $$, '%no cuadra%');
+select pg_temp.expect_error($$ select public.checkout_table(current_setting('tf.m1')::uuid, 'card', 0, 1260, 0, null, 'p-x', jsonb_build_array(jsonb_build_object('lineId', current_setting('tf.cana'), 'qty', 1))) $$, '%no se pueden cobrar%');
+select public.checkout_table(current_setting('tf.m1')::uuid, 'card', 0, 1260, 0, null, 'p-1', jsonb_build_array(jsonb_build_object('lineId', current_setting('tf.burger'), 'qty', 1)));
+select pg_temp.check((select paid_cents = 1260 and status = 'open' from public.orders where id = current_setting('tf.t2')::uuid), 'cobrar una hamburguesa deja la mesa abierta con lo pendiente');
+select pg_temp.check((select paid_qty = 1 from public.order_items where id = current_setting('tf.burger')::uuid), 'queda marcada la unidad cobrada');
+select pg_temp.expect_error($$ select public.set_order_discount(current_setting('tf.m1')::uuid, 20, 'más', '9182') $$, '%cobrada en parte%');
+select pg_temp.expect_error($$ select public.adjust_order_line(current_setting('tf.burger')::uuid, 'void', 'se quemó', '9182') $$, '%cobrada en parte%');
+select pg_temp.expect_error($$ select public.checkout_table(current_setting('tf.m1')::uuid, 'cash', 0, 0, 1300, null, 'p-2', null, 1300) $$, '%más de lo que queda%');
+select public.checkout_table(current_setting('tf.m1')::uuid, 'cash', 0, 0, 500, null, 'p-2', null, 500);
+select pg_temp.check((select status = 'open' and paid_cents = 1760 from public.orders where id = current_setting('tf.t2')::uuid), 'un pago por importe (partes iguales) suma a lo cobrado');
+select public.checkout_table(current_setting('tf.m1')::uuid, 'cash', 0, 0, 760);
+select pg_temp.check((select status = 'closed' and paid_cents = 2520 from public.orders where id = current_setting('tf.t2')::uuid), 'el último pago cobra lo pendiente exacto y cierra la mesa');
+select pg_temp.check((select bool_and(paid_qty = qty) from public.order_items where id = current_setting('tf.burger')::uuid), 'al cerrar, todo queda cobrado');
+select pg_temp.check((select count(*) = 3 and sum(subtotal_cents) = 2520 from public.tf_checkouts where order_id = current_setting('tf.t2')::uuid), 'tres cobros que suman la cuenta');
+
 -- Fichajes
 select public.clock_staff(current_setting('tf.carlos')::uuid, 'in');
 select pg_temp.expect_error($$ select public.clock_staff(current_setting('tf.carlos')::uuid, 'in') $$, '%No se puede fichar%');
@@ -255,9 +319,9 @@ select pg_temp.check((select count(*) = 0 from public.payments p join public.cas
 
 -- Carta: el gerente cambia precios y quita productos sin alterar lo ya cobrado
 update public.menu_items set price_cents = 300 where name = 'Caña';
-select pg_temp.check((select unit_price_cents from public.order_items where title = 'Caña') = 260, 'cambiar el precio no altera lo ya pedido');
+select pg_temp.check((select unit_price_cents from public.order_items where title = 'Caña' and order_id = current_setting('tf.ticket')::uuid) = 260, 'cambiar el precio no altera lo ya pedido');
 delete from public.menu_items where name = 'Caña';
-select pg_temp.check((select menu_item_id is null and unit_price_cents = 260 from public.order_items where title = 'Caña'), 'quitar un producto conserva la línea con su precio');
+select pg_temp.check((select menu_item_id is null and unit_price_cents = 260 from public.order_items where title = 'Caña' and order_id = current_setting('tf.ticket')::uuid), 'quitar un producto conserva la línea con su precio');
 select pg_temp.expect_error($$ insert into public.menu_items (restaurant_id, name, category, price_cents, station) values (current_setting('tf.rid')::uuid, 'BRAVAS', 'tapas', 100, 'kitchen') $$, '%duplicate key%');
 
 -- Ahora sí se puede quitar la mesa: como tiene cobros, se archiva (no se pierde el historial).
@@ -266,7 +330,7 @@ values (current_setting('tf.rid')::uuid, current_setting('tf.zone')::uuid, 'Pare
 select public.delete_floor_elements(array[current_setting('tf.m1')::uuid, (select id from public.tables where label = 'Pared')]);
 select pg_temp.check((select archived_at is not null from public.tables where id = current_setting('tf.m1')::uuid), 'una mesa con historial se archiva');
 select pg_temp.check(not exists (select 1 from public.tables where label = 'Pared'), 'un elemento sin historial se borra');
-select pg_temp.check((select count(*) = 2 from public.payments), 'los cobros de la mesa archivada se conservan');
+select pg_temp.check((select count(*) = 5 from public.payments), 'los cobros de la mesa archivada se conservan');
 
 -- ── Renovación de QR y revocación ───────────────────────────────────────────
 -- Renovar SIN desconectar: el papel viejo deja de valer, el móvil sigue funcionando.

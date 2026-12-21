@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { addDays, buildRotaShift, rotaGrid, shiftDate, slotOf, slotTimes, weekDays, weekStart } from "./rota";
 import { buildWorkSessions, correctionTimes, minutesByStaff, timeSheetCsv, validateSessionCorrection } from "./timeReport";
 import type { Staff, TimeEntry } from "./types";
+import { makeLine } from "./order";
 
 const local = (y: number, mo: number, d: number, h = 0, mi = 0) => new Date(y, mo - 1, d, h, mi).toISOString();
 
@@ -65,7 +66,7 @@ describe("ticket impreso", () => {
   it("agrupa líneas iguales y suma el subtotal", async () => {
     const { buildReceipt, paymentReference } = await import("./receipt");
     const line = (name: string, priceCents: number, qty: number) =>
-      ({ id: name + qty, menuItemId: null, name, priceCents, qty, station: "bar", note: null, status: "ready", sentAt: null, readyAt: null }) as const;
+      makeLine({ id: name + qty, menuItemId: null, name, priceCents, qty, station: "bar", status: "ready" });
     const r = buildReceipt({
       kind: "prebill", restaurantName: "Bar", tableLabel: "M1", waiterName: null, at: "2026-12-20T12:00:00Z",
       lines: [line("Caña", 260, 2), line("Bravas", 750, 1), line("Caña", 260, 1), line("Caña", 300, 1)],

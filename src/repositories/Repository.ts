@@ -31,7 +31,8 @@ import type {
   TipSplitMode,
   Zone,
 } from "../domain/types";
-import type { MenuItemInput } from "../domain/menu";
+import type { MenuItemInput, ModifierPick } from "../domain/menu";
+import type { Course } from "../domain/types";
 import type { LocalDate, RotaShift, RotaShiftInput, ShiftSwapRequest, ShiftSwapResolution } from "../domain/rota";
 import type { SessionCorrection } from "../domain/timeReport";
 
@@ -75,8 +76,26 @@ export interface Repository {
   // Comandas
   listOpenTickets(): Promise<Ticket[]>;
   getOpenTicket(tableId: Id): Promise<Ticket | null>;
-  /** Añade una unidad del producto como borrador (agrupa con un borrador igual). Marca la mesa como ocupada. */
-  addLine(tableId: Id, menuItemId: Id, opts?: { note?: string; staffId?: Id }): Promise<Ticket>;
+  /**
+   * Añade una unidad del producto como borrador (agrupa con un borrador igual: mismas opciones, nota y tiempo).
+   * Las opciones se validan contra la carta y fijan el precio. Marca la mesa como ocupada.
+   */
+  addLine(tableId: Id, menuItemId: Id, opts?: AddLineOptions): Promise<Ticket>;
+  /** Cambia el tiempo (primeros/segundos/postres) de una línea aún en borrador. */
+  setLineCourse(lineId: Id, course: Course | null): Promise<Ticket>;
+  /** «Marchar»: las líneas retenidas de ese tiempo pasan a cocina. */
+  fireCourse(tableId: Id, course: Course): Promise<Ticket>;
+  /** El camarero ha recogido/servido una línea lista. */
+  markLineServed(lineId: Id): Promise<void>;
+  /** Comensales de la mesa (abre la comanda si no la hay). */
+  setGuests(tableId: Id, guests: number | null): Promise<Ticket>;
+  /**
+   * Invitar, quitar la invitación o anular una línea enviada, con motivo. Solo gerente: desde otro
+   * dispositivo hace falta el PIN de un gerente (vale solo para esta acción).
+   */
+  adjustLine(input: LineAdjustment): Promise<Ticket>;
+  /** Descuento (0–100 %) sobre la comanda, con motivo. Mismo permiso que `adjustLine`. */
+  setDiscount(input: { tableId: Id; pct: number; reason: string; managerPin?: string }): Promise<Ticket>;
   /** Cambia la cantidad de una línea en borrador; qty 0 la elimina. */
   setDraftLineQty(lineId: Id, qty: number): Promise<Ticket>;
   /** Envía los borradores de la mesa a barra/cocina. */
@@ -88,7 +107,10 @@ export interface Repository {
   getCurrentShift(): Promise<Shift>;
   listShiftPayments(shiftId?: Id): Promise<Payment[]>;
   getCashSummary(shiftId?: Id): Promise<CashSummary>;
-  /** Cobro atómico: registra el pago, cierra la comanda, deshace uniones y deja la mesa "por limpiar". */
+  /**
+   * Cobro atómico: registra el pago; si con él queda todo pagado, cierra la comanda, deshace uniones y
+   * deja la mesa "por limpiar". Con `part` se cobra solo una parte (cuenta dividida).
+   */
   checkoutTable(input: CheckoutInput): Promise<Payment>;
   /** Pedidos cobrados en [from, to] (por hora de cobro), del más reciente al más antiguo. */
   listClosedOrders(range: { from: IsoDateTime; to: IsoDateTime }): Promise<ClosedOrder[]>;
@@ -185,6 +207,24 @@ export interface CheckoutInput {
    * mismo id (p. ej. desde la cola offline), el servidor no lo registra dos veces.
    */
   clientOpId?: string;
+  /** Cuenta dividida: unidades concretas o un importe (sin propina). Sin `part` se cobra todo lo pendiente. */
+  part?: { lines: { lineId: Id; qty: number }[] } | { amountCents: Cents };
+}
+
+export interface AddLineOptions {
+  note?: string;
+  staffId?: Id;
+  modifiers?: ModifierPick[];
+  /** undefined = el tiempo por defecto del producto. */
+  course?: Course | null;
+}
+
+export interface LineAdjustment {
+  lineId: Id;
+  action: "comp" | "uncomp" | "void";
+  reason: string;
+  /** PIN de un gerente si quien lo hace no es gerente. */
+  managerPin?: string;
 }
 
 export interface StaffInput {

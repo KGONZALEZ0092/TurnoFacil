@@ -163,7 +163,7 @@ describe("DemoMemoryRepository · carta", () => {
     expect((await repo.listMenuItems({ includeUnavailable: true })).some((m) => m.id === "f1")).toBe(false);
     const m1 = await repo.getOpenTicket("m1");
     expect(m1!.lines.find((l) => l.name === "Patatas Bravas")).toMatchObject({ priceCents: 750, menuItemId: null });
-    await expect(repo.checkoutTable({ tableId: "m1", method: "card", tipCents: 0 })).resolves.toMatchObject({ subtotalCents: 1270 });
+    await expect(repo.checkoutTable({ tableId: "m1", method: "card", tipCents: 0 })).resolves.toMatchObject({ subtotalCents: 1270 + 1650 }); // + el pulpo que espera como segundo
   });
 });
 
@@ -423,7 +423,7 @@ describe("DemoMemoryRepository · histórico de pedidos", () => {
     const paid = await repo.checkoutTable({ tableId: "m1", method: "card", tipCents: 50 });
     const today = await repo.listClosedOrders({ from: new Date(NOW - 3_600_000).toISOString(), to: new Date(NOW).toISOString() });
     expect(today[0].payment.id).toBe(paid.id);
-    expect(today[0].lines.map((l) => l.name)).toEqual(["Caña Estrella", "Patatas Bravas"]);
+    expect(today[0].lines.map((l) => l.name)).toEqual(["Caña Estrella", "Patatas Bravas", "Pulpo a la Gallega"]);
     expect(today[0].waiterStaffId).toBe("s1");
     // Cambiar el precio en la carta no altera el ticket ya cobrado.
     const cana = (await repo.listMenuItems()).find((m) => m.name === "Caña Estrella")!;

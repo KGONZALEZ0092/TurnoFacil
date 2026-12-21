@@ -106,6 +106,42 @@ describe.skipIf(!URL_ || !SECRET)("SupabaseRepository contra el esquema real (Po
     expect(history[0].payment).toMatchObject({ id: payment.id, totalCents: 1400 });
     expect(history[0].lines.reduce((a, l) => a + l.priceCents * l.qty, 0)).toBe(1270);
 
+    // Extras, tiempos, invitación con PIN de gerente, descuento y cuenta dividida.
+    const burger = await owner.upsertMenuItem({
+      name: "Hamburguesa", category: "food", priceCents: 1200, station: "kitchen", allergens: ["gluten", "milk"], course: 2,
+      modifierGroups: [
+        { id: "punto", name: "Punto", min: 1, max: 1, options: [{ id: "poco", name: "Poco hecha", priceCents: 0 }, { id: "hecha", name: "Hecha", priceCents: 0 }] },
+        { id: "extras", name: "Extras", min: 0, max: 2, options: [{ id: "queso", name: "Queso", priceCents: 150 }, { id: "bacon", name: "Bacon", priceCents: 200 }] },
+      ],
+    });
+    expect(burger).toMatchObject({ allergens: ["gluten", "milk"], course: 2 });
+    await expect(phone.addLine(m2.id, burger.id)).rejects.toThrow(/punto/i);
+    const mods = [{ groupId: "punto", optionId: "poco" }, { groupId: "extras", optionId: "queso" }];
+    await phone.addLine(m2.id, burger.id, { modifiers: mods });
+    await phone.addLine(m2.id, burger.id, { modifiers: mods });
+    await phone.addLine(m2.id, cana.id);
+    let t2 = await phone.setGuests(m2.id, 2);
+    expect(t2.guests).toBe(2);
+    expect(t2.lines[0]).toMatchObject({ qty: 2, priceCents: 1350, course: 2, allergens: ["gluten", "milk"] });
+    t2 = await phone.sendDraftLines(m2.id);
+    expect(t2.lines.map((l) => l.firedAt !== null)).toEqual([false, true]);
+    t2 = await phone.fireCourse(m2.id, 2);
+    expect(t2.lines.every((l) => l.firedAt !== null)).toBe(true);
+    await phone.markLineServed(t2.lines[1].id);
+    await expect(phone.adjustLine({ lineId: t2.lines[1].id, action: "comp", reason: "cliente habitual" })).rejects.toThrow(/PIN de un gerente/);
+    await expect(phone.adjustLine({ lineId: t2.lines[1].id, action: "comp", reason: "cliente habitual", managerPin: "4821" })).rejects.toThrow(/PIN de gerente incorrecto/);
+    t2 = await phone.adjustLine({ lineId: t2.lines[1].id, action: "comp", reason: "cliente habitual", managerPin: "9182" });
+    expect(t2.lines[1]).toMatchObject({ compReason: "cliente habitual", servedAt: expect.any(String) });
+    t2 = await owner.setDiscount({ tableId: m2.id, pct: 10, reason: "amigos" });
+    expect(t2.discountPct).toBe(10);
+    // 2 × 13,50 = 27,00 − 10 % = 24,30: una hamburguesa (12,15) y el resto.
+    const half = await phone.checkoutTable({ tableId: m2.id, method: "card", tipCents: 0, part: { lines: [{ lineId: t2.lines[0].id, qty: 1 }] } });
+    expect(half.subtotalCents).toBe(1215);
+    expect((await phone.getOpenTicket(m2.id))).toMatchObject({ paidCents: 1215 });
+    const rest = await phone.checkoutTable({ tableId: m2.id, method: "cash", tipCents: 0, cashGivenCents: 2000 });
+    expect(rest.subtotalCents).toBe(1215);
+    expect(await phone.getOpenTicket(m2.id)).toBeNull();
+
     // Fichaje: entrada, pausa, reanudar, salida.
     const t0 = new Date(Date.now() - 60_000).toISOString();
     for (const a of ["in", "pause", "resume", "out"] as const) expect((await phone.clock(carlos.id, a)).action).toBe(a);
@@ -160,7 +196,7 @@ describe.skipIf(!URL_ || !SECRET)("SupabaseRepository contra el esquema real (Po
     await owner.deleteFloorElement(m1.id);
     await owner.saveFloorLayout(zone.id, (await owner.listFloorElements(zone.id)).filter((e) => e.label !== "Pared"));
     expect((await owner.listFloorElements(zone.id)).map((e) => e.label)).toEqual(["M2"]);
-    expect(await owner.listShiftPayments(closure.shift.id)).toHaveLength(1);
+    expect(await owner.listShiftPayments(closure.shift.id)).toHaveLength(3);
 
     // Dispositivos: el gerente ve el móvil y lo desconecta; el móvil pierde el acceso.
     const devices = await owner.listDevices();

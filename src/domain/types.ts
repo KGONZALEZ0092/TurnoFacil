@@ -75,6 +75,11 @@ export interface TableGroup {
 export type MenuCategory = "drinks" | "tapas" | "food";
 export type Station = "bar" | "kitchen";
 
+/** Los 14 alérgenos de declaración obligatoria (Reglamento UE 1169/2011). */
+export type Allergen =
+  | "gluten" | "crustaceans" | "eggs" | "fish" | "peanuts" | "soy" | "milk"
+  | "nuts" | "celery" | "mustard" | "sesame" | "sulphites" | "lupin" | "molluscs";
+
 export interface MenuItem {
   id: Id;
   name: string;
@@ -83,6 +88,41 @@ export interface MenuItem {
   station: Station;
   active: boolean;
   sortOrder: number;
+  allergens: Allergen[];
+  /** Opciones al pedir (punto de la carne, tamaño, extras con suplemento). */
+  modifierGroups: ModifierGroup[];
+  /** Tiempo por defecto al pedirlo (null = sin tiempo, p. ej. bebidas). */
+  course: Course | null;
+}
+
+/** Primeros, segundos y postres. Los tiempos 2 y 3 esperan a «Marchar» para salir en cocina. */
+export type Course = 1 | 2 | 3;
+
+export interface ModifierOption {
+  id: Id;
+  name: string;
+  /** Suplemento por unidad (0 si no cambia el precio). */
+  priceCents: Cents;
+}
+
+export interface ModifierGroup {
+  id: Id;
+  /** p. ej. «Punto», «Tamaño», «Extras». */
+  name: string;
+  /** Mínimo de opciones a elegir (1 = obligatorio). */
+  min: number;
+  /** Máximo de opciones (1 = una sola). */
+  max: number;
+  options: ModifierOption[];
+}
+
+/** Opción elegida, copiada en la línea (cambiar la carta no altera lo pedido). */
+export interface LineModifier {
+  groupId: Id;
+  optionId: Id;
+  groupName: string;
+  name: string;
+  priceCents: Cents;
 }
 
 /** draft = aún en el móvil del camarero · sent = en barra/cocina · ready = marcada como lista en el KDS. */
@@ -99,6 +139,21 @@ export interface TicketLine {
   status: LineStatus;
   sentAt: IsoDateTime | null;
   readyAt: IsoDateTime | null;
+  /** Copia de los alérgenos del producto al pedirlo (sale en cocina y en el ticket). */
+  allergens: Allergen[];
+  /** Opciones elegidas; `priceCents` ya incluye sus suplementos. */
+  modifiers: LineModifier[];
+  course: Course | null;
+  /** Cuándo puede empezar cocina. Null en una línea enviada = tiempo retenido hasta «Marchar». */
+  firedAt: IsoDateTime | null;
+  /** El camarero la ha recogido/servido. */
+  servedAt: IsoDateTime | null;
+  /** Invitación: no se cobra. */
+  compReason: string | null;
+  /** Anulada después de enviarse: no se cobra ni se cocina, pero queda registrada. */
+  voidReason: string | null;
+  /** Unidades ya cobradas en una cuenta dividida. */
+  paidQty: number;
 }
 
 export interface Ticket {
@@ -108,6 +163,13 @@ export interface Ticket {
   openedAt: IsoDateTime;
   lastSentAt: IsoDateTime | null;
   lines: TicketLine[];
+  /** Comensales sentados (para el ticket medio por persona). */
+  guests: number | null;
+  /** Descuento sobre toda la comanda (0–100 %), con su motivo. */
+  discountPct: number;
+  discountReason: string | null;
+  /** Ya cobrado en cobros parciales (sin propinas). */
+  paidCents: Cents;
 }
 
 // ─── Caja ─────────────────────────────────────────────────────────────────────

@@ -4,12 +4,14 @@ import { normalizeElement } from "../../domain/floor";
 import { linkStatus } from "../../domain/types";
 import { bindDeviceWithToken, confirmManagerBinding, getManagerBindRequest } from "./session";
 import { distributeTips } from "../../domain/tips";
-import { sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
+import { MAX_GUESTS, resolveModifiers, sameModifiers, sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
+import { firesOnSend, isHeld, MAX_DISCOUNT_PCT, MIN_ADJUST_REASON, planCheckout } from "../../domain/order";
 import { workedHoursByStaff } from "../../domain/timeTracking";
 import { addDays, parseLocalDate, slotTimes, validateRotaShiftInput, type LocalDate, type RotaShift, type RotaShiftInput, type ShiftSwapRequest, type ShiftSwapResolution } from "../../domain/rota";
 import type { SessionCorrection } from "../../domain/timeReport";
 import type {
   BoundDevice,
+  Course,
   CashSummary,
   ClosedOrder,
   ClockAction,
@@ -41,9 +43,11 @@ import type {
 import {
   RepositoryError,
   isValidPin,
+  type AddLineOptions,
   type ChangeListener,
   type ChangedEntity,
   type CheckoutInput,
+  type LineAdjustment,
   type Repository,
   type RepositoryErrorCode,
   type StaffInput,
@@ -57,6 +61,7 @@ import {
   toRotaShift,
   type RotaShiftRow,
   TICKET_SELECT,
+  MENU_ITEM_COLUMNS,
   TIME_SESSION_SELECT,
   sessionsToTimeEntries,
   type TimeSessionRow,
@@ -293,7 +298,7 @@ export class SupabaseRepository implements Repository {
   async listMenuItems(opts: { includeUnavailable?: boolean } = {}): Promise<MenuItem[]> {
     let q = this.db
       .from("menu_items")
-      .select("id, name, category, price_cents, station, active, sort_order")
+      .select(MENU_ITEM_COLUMNS)
       .eq("restaurant_id", this.restaurantId);
     if (!opts.includeUnavailable) q = q.eq("active", true);
     const rows = await this.run(q.returns<MenuItemRow[]>());
@@ -311,11 +316,14 @@ export class SupabaseRepository implements Repository {
       station: v.station,
       ...(v.active !== undefined && { active: v.active }),
       ...(v.sortOrder !== undefined && { sort_order: v.sortOrder }),
+      ...(v.allergens !== undefined && { allergens: v.allergens }),
+      ...(v.modifierGroups !== undefined && { modifier_groups: v.modifierGroups }),
+      ...(v.course !== undefined && { course: v.course }),
     };
     const q = v.id
       ? this.db.from("menu_items").update(values).eq("restaurant_id", this.restaurantId).eq("id", v.id)
       : this.db.from("menu_items").insert({ ...values, restaurant_id: this.restaurantId });
-    const row = await this.run(q.select("id, name, category, price_cents, station, active, sort_order").single<MenuItemRow>());
+    const row = await this.run(q.select(MENU_ITEM_COLUMNS).single<MenuItemRow>());
     return toMenuItem(row);
   }
 
@@ -362,36 +370,46 @@ export class SupabaseRepository implements Repository {
     return toTicket(unwrap(res));
   }
 
-  async addLine(tableId: Id, menuItemId: Id, opts: { note?: string; staffId?: Id } = {}): Promise<Ticket> {
-    const item = await this.run(
+  async addLine(tableId: Id, menuItemId: Id, opts: AddLineOptions = {}): Promise<Ticket> {
+    const row = await this.run(
       this.db
         .from("menu_items")
-        .select("id, name, category, price_cents, station, active, sort_order")
+        .select(MENU_ITEM_COLUMNS)
         .eq("restaurant_id", this.restaurantId)
         .eq("id", menuItemId)
         .eq("active", true)
         .maybeSingle<MenuItemRow>(),
     );
-    if (!item) throw new RepositoryError("not_found", "Producto no disponible");
+    if (!row) throw new RepositoryError("not_found", "Producto no disponible");
+    const item = toMenuItem(row);
+    const resolved = resolveModifiers(item, opts.modifiers ?? []);
+    if (!resolved.ok) throw new RepositoryError("invalid", resolved.error);
+    const course = opts.course === undefined ? item.course : opts.course;
 
     const ticket = await this.getOrOpenTicket(tableId, opts.staffId);
     const note = opts.note?.trim() || null;
-    const existing = ticket.lines.find((l) => l.status === "draft" && l.menuItemId === item.id && l.note === note);
+    const existing = ticket.lines.find(
+      (l) => l.status === "draft" && l.menuItemId === item.id && l.note === note && l.course === course && sameModifiers(l.modifiers, resolved.modifiers),
+    );
     if (existing) {
       await this.run(
         this.db.from("order_items").update({ qty: existing.qty + 1 }).eq("restaurant_id", this.restaurantId).eq("id", existing.id),
       );
     } else {
+      // Nombre, precio (con extras), estación y alérgenos los vuelve a poner el servidor desde la carta.
       await this.run(
         this.db.from("order_items").insert({
           restaurant_id: this.restaurantId,
           order_id: ticket.id,
           menu_item_id: item.id,
           title: item.name,
-          unit_price_cents: item.price_cents,
+          unit_price_cents: resolved.unitPriceCents,
           qty: 1,
           station: item.station,
           notes: note ?? "",
+          modifiers: resolved.modifiers,
+          allergens: item.allergens,
+          course,
         }),
       );
     }
@@ -404,6 +422,109 @@ export class SupabaseRepository implements Repository {
         .in("status", ["free", "cleaning"]),
     );
     return (await this.getOpenTicket(tableId))!;
+  }
+
+  private async tableOfLine(lineId: Id): Promise<{ tableId: Id; sentAt: string | null }> {
+    const line = await this.run(
+      this.db
+        .from("order_items")
+        .select("id, sent_at, orders!inner(table_id)")
+        .eq("restaurant_id", this.restaurantId)
+        .eq("id", lineId)
+        .maybeSingle<{ id: string; sent_at: string | null; orders: { table_id: string } }>(),
+    );
+    if (!line) throw new RepositoryError("not_found", "Línea no encontrada");
+    return { tableId: line.orders.table_id, sentAt: line.sent_at };
+  }
+
+  private async openTicketOrFail(tableId: Id): Promise<Ticket> {
+    const ticket = await this.getOpenTicket(tableId);
+    if (!ticket) throw new RepositoryError("not_found", "La mesa no tiene comanda");
+    return ticket;
+  }
+
+  async setLineCourse(lineId: Id, course: Course | null): Promise<Ticket> {
+    const { tableId, sentAt } = await this.tableOfLine(lineId);
+    if (sentAt !== null) throw new RepositoryError("conflict", "La línea ya se envió a barra/cocina");
+    await this.run(this.db.from("order_items").update({ course }).eq("restaurant_id", this.restaurantId).eq("id", lineId).is("sent_at", null));
+    return this.openTicketOrFail(tableId);
+  }
+
+  async fireCourse(tableId: Id, course: Course): Promise<Ticket> {
+    const ticket = await this.openTicketOrFail(tableId);
+    const ids = ticket.lines.filter((l) => isHeld(l) && l.course === course).map((l) => l.id);
+    if (ids.length === 0) throw new RepositoryError("invalid", "No hay nada esperando de ese tiempo");
+    await this.run(
+      this.db
+        .from("order_items")
+        .update({ fired_at: new Date().toISOString() })
+        .eq("restaurant_id", this.restaurantId)
+        .in("id", ids)
+        .is("fired_at", null),
+    );
+    return this.openTicketOrFail(tableId);
+  }
+
+  async markLineServed(lineId: Id): Promise<void> {
+    await this.run(
+      this.db
+        .from("order_items")
+        .update({ served_at: new Date().toISOString() })
+        .eq("restaurant_id", this.restaurantId)
+        .eq("id", lineId)
+        .is("served_at", null),
+    );
+  }
+
+  async setGuests(tableId: Id, guests: number | null): Promise<Ticket> {
+    if (guests !== null && (!Number.isInteger(guests) || guests < 1 || guests > MAX_GUESTS)) {
+      throw new RepositoryError("invalid", "Número de comensales no válido");
+    }
+    const ticket = await this.getOrOpenTicket(tableId);
+    await this.run(this.db.from("orders").update({ guests }).eq("restaurant_id", this.restaurantId).eq("id", ticket.id));
+    await this.run(
+      this.db.from("tables").update({ status: "occupied" }).eq("restaurant_id", this.restaurantId).eq("id", tableId).in("status", ["free", "cleaning"]),
+    );
+    return this.openTicketOrFail(tableId);
+  }
+
+  /** Las RPC de gerente devuelven 'bad_pin' (en vez de error) para que el intento fallido quede registrado. */
+  private checkManagerResult(result: unknown): void {
+    if (result === "bad_pin") throw new RepositoryError("forbidden", "PIN de gerente incorrecto");
+  }
+
+  async adjustLine(input: LineAdjustment): Promise<Ticket> {
+    const reason = input.reason.trim();
+    if (input.action !== "uncomp" && reason.length < MIN_ADJUST_REASON) throw new RepositoryError("invalid", "Escribe el motivo");
+    const { tableId } = await this.tableOfLine(input.lineId);
+    this.checkManagerResult(
+      await this.run(
+        this.db.rpc("adjust_order_line", {
+          p_line_id: input.lineId,
+          p_action: input.action,
+          p_reason: reason,
+          p_manager_pin: input.managerPin ?? null,
+        }),
+      ),
+    );
+    return this.openTicketOrFail(tableId);
+  }
+
+  async setDiscount(input: { tableId: Id; pct: number; reason: string; managerPin?: string }): Promise<Ticket> {
+    if (!Number.isInteger(input.pct) || input.pct < 0 || input.pct > MAX_DISCOUNT_PCT) throw new RepositoryError("invalid", "Descuento no válido");
+    const reason = input.reason.trim();
+    if (input.pct > 0 && reason.length < MIN_ADJUST_REASON) throw new RepositoryError("invalid", "Escribe el motivo");
+    this.checkManagerResult(
+      await this.run(
+        this.db.rpc("set_order_discount", {
+          p_table_id: input.tableId,
+          p_pct: input.pct,
+          p_reason: reason,
+          p_manager_pin: input.managerPin ?? null,
+        }),
+      ),
+    );
+    return this.openTicketOrFail(input.tableId);
   }
 
   async setDraftLineQty(lineId: Id, qty: number): Promise<Ticket> {
@@ -435,14 +556,21 @@ export class SupabaseRepository implements Repository {
     }
     const { hasKitchenDisplay } = await this.getRestaurant();
     const at = new Date().toISOString();
-    await this.run(
-      this.db
-        .from("order_items")
-        .update({ status: hasKitchenDisplay ? "pending" : "ready", sent_at: at, ready_at: hasKitchenDisplay ? null : at })
-        .eq("restaurant_id", this.restaurantId)
-        .eq("order_id", ticket.id)
-        .is("sent_at", null),
-    );
+    // Primeros (o sin tiempo) salen ya; segundos y postres esperan a «Marchar». Sin pantalla, todo sale.
+    const drafts = ticket.lines.filter((l) => l.status === "draft");
+    const fire = drafts.filter((l) => !hasKitchenDisplay || firesOnSend(l.course)).map((l) => l.id);
+    const hold = drafts.filter((l) => !fire.includes(l.id)).map((l) => l.id);
+    for (const [ids, firedAt] of [[fire, at], [hold, null]] as const) {
+      if (ids.length === 0) continue;
+      await this.run(
+        this.db
+          .from("order_items")
+          .update({ status: hasKitchenDisplay ? "pending" : "ready", sent_at: at, fired_at: firedAt, ready_at: hasKitchenDisplay ? null : at })
+          .eq("restaurant_id", this.restaurantId)
+          .in("id", ids)
+          .is("sent_at", null),
+      );
+    }
     return (await this.getOpenTicket(tableId))!;
   }
 
@@ -529,15 +657,17 @@ export class SupabaseRepository implements Repository {
   async checkoutTable(input: CheckoutInput): Promise<Payment> {
     const ticket = await this.getOpenTicket(input.tableId);
     if (!ticket || ticket.lines.length === 0) throw new RepositoryError("invalid", "La mesa no tiene nada que cobrar");
+    const plan = planCheckout(ticket, input.part);
+    if (!plan.ok) throw new RepositoryError("invalid", plan.error);
     const tipCents = Math.max(0, Math.round(input.tipCents));
     const settlement = computeSettlement({
       method: input.method,
-      subtotalCents: linesSubtotal(ticket.lines),
+      subtotalCents: plan.amountCents,
       tipCents,
       cardCents: input.cardCents,
       cashGivenCents: input.cashGivenCents,
     });
-    if (!settlement.settled) throw new RepositoryError("invalid", "El cobro no está completo");
+    if (!settlement.settled && plan.amountCents > 0) throw new RepositoryError("invalid", "El cobro no está completo");
     // El servidor vuelve a calcular el subtotal y rechaza el cobro si no cuadra.
     const row = (await this.run(
       this.db.rpc("checkout_table", {
@@ -548,6 +678,8 @@ export class SupabaseRepository implements Repository {
         p_cash_cents: settlement.cashCents,
         p_staff_id: input.staffId ?? null,
         p_client_op_id: input.clientOpId ?? crypto.randomUUID(),
+        p_parts: input.part && "lines" in input.part ? input.part.lines : null,
+        p_amount_cents: input.part && "amountCents" in input.part ? input.part.amountCents : null,
       }),
     )) as PaymentRow;
     return toPayment(row);

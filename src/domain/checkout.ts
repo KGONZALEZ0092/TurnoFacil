@@ -1,7 +1,8 @@
 import type { Cents, PayMethod, Payment, TicketLine, CashSummary } from "./types";
 
+/** Suma de lo que se cobra: sin invitaciones ni anulaciones (sin descuento de comanda; ver `ticketTotals`). */
 export const linesSubtotal = (lines: readonly TicketLine[]): Cents =>
-  lines.reduce((acc, l) => acc + l.priceCents * l.qty, 0);
+  lines.reduce((acc, l) => (l.voidReason === null && l.compReason === null ? acc + l.priceCents * l.qty : acc), 0);
 
 export const hasOpenLines = (lines: readonly TicketLine[]): boolean => lines.length > 0;
 
@@ -51,13 +52,16 @@ export function computeSettlement(input: SettlementInput): Settlement {
 }
 
 export function summarizePayments(payments: readonly Payment[]): CashSummary {
-  return payments.reduce<CashSummary>(
+  const sum = payments.reduce<CashSummary>(
     (acc, p) => ({
       cashCents: acc.cashCents + p.cashCents,
       cardCents: acc.cardCents + p.cardCents,
       tipsCents: acc.tipsCents + p.tipCents,
-      closedTables: acc.closedTables + 1,
+      closedTables: 0,
     }),
     { cashCents: 0, cardCents: 0, tipsCents: 0, closedTables: 0 },
   );
+  // Una cuenta dividida son varios cobros de la misma comanda: cuenta como una mesa.
+  const tickets = new Set(payments.map((p) => p.ticketId ?? p.id));
+  return { ...sum, closedTables: tickets.size };
 }

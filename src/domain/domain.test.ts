@@ -45,7 +45,8 @@ describe("computeSettlement", () => {
 
 describe("summarizePayments", () => {
   it("suma efectivo, tarjeta, propinas y mesas", () => {
-    const p = (cash: number, card: number, tip: number) => ({ cashCents: cash, cardCents: card, tipCents: tip }) as Payment;
+    let n = 0;
+    const p = (cash: number, card: number, tip: number) => ({ id: `p${++n}`, ticketId: `t${n}`, cashCents: cash, cardCents: card, tipCents: tip }) as Payment;
     expect(summarizePayments([p(1900, 0, 100), p(0, 2650, 200)])).toEqual({ cashCents: 1900, cardCents: 2650, tipsCents: 300, closedTables: 2 });
   });
 });
@@ -135,7 +136,7 @@ describe("carta", () => {
     expect(validateMenuItemInput({ name: "Agua", category: "postres" as never, priceCents: 100, station: "bar" }).ok).toBe(false);
   });
   it("ordena por categoría y luego por orden", () => {
-    const m = (id: string, category: "drinks" | "tapas" | "food", sortOrder: number) => ({ id, name: id, category, sortOrder, priceCents: 1, station: "bar" as const, active: true });
+    const m = (id: string, category: "drinks" | "tapas" | "food", sortOrder: number) => ({ id, name: id, category, sortOrder, priceCents: 1, station: "bar" as const, active: true, allergens: [], modifierGroups: [], course: null });
     expect(sortMenu([m("p", "food", 0), m("b2", "drinks", 1), m("t", "tapas", 0), m("b1", "drinks", 0)]).map((x) => x.id)).toEqual(["b1", "b2", "t", "p"]);
   });
 });
