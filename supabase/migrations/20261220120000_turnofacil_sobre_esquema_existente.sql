@@ -190,9 +190,15 @@ alter table public.restaurants
   add column if not exists guest_ordering text not null default 'confirm' check (guest_ordering in ('off', 'menu', 'confirm', 'direct')),
   add column if not exists owner_email text check (owner_email is null or owner_email ~ '^[^@\s]+@[^@\s]+\.[^@\s]+$');
 
+-- Zonas: foto o plano de fondo (Storage, bucket floor-plans) y su opacidad.
+alter table public.zones
+  add column if not exists background_url text check (background_url is null or length(background_url) <= 1000),
+  add column if not exists background_opacity integer not null default 60 check (background_opacity between 10 and 100);
+
 -- Plano: estilo visual y archivo (las mesas con historial de comandas no se borran, se archivan).
 alter table public.tables
-  add column if not exists style text not null default 'standard' check (style in ('standard', 'wood', 'contrast')),
+  add column if not exists style text not null default 'standard'
+    check (style in ('standard', 'wood', 'contrast', 'blue', 'green', 'terracotta', 'purple', 'grey', 'sand')),
   add column if not exists created_at timestamptz not null default now(),
   add column if not exists archived_at timestamptz;
 
@@ -2420,6 +2426,26 @@ begin
   end loop;
 end;
 $grants$;
+
+-- Fotos de fondo del plano: bucket público (las URL llevan un uuid) con una carpeta por local.
+-- Solo el gerente del local sube o borra en su carpeta. Si el proyecto no tiene Storage, se omite.
+do $storage$
+begin
+  if to_regclass('storage.buckets') is null or to_regclass('storage.objects') is null then
+    raise notice 'TurnoFácil · sin Storage: las fotos de fondo del plano no estarán disponibles';
+    return;
+  end if;
+  insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+  values ('floor-plans', 'floor-plans', true, 2000000, array['image/jpeg', 'image/png', 'image/webp'])
+  on conflict (id) do nothing;
+  execute $p$create policy tf_floor_plans_insert on storage.objects for insert to authenticated
+    with check (bucket_id = 'floor-plans' and case when (storage.foldername(name))[1] ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                     then public.tf_is_manager(((storage.foldername(name))[1])::uuid) else false end)$p$;
+  execute $p$create policy tf_floor_plans_delete on storage.objects for delete to authenticated
+    using (bucket_id = 'floor-plans' and case when (storage.foldername(name))[1] ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                     then public.tf_is_manager(((storage.foldername(name))[1])::uuid) else false end)$p$;
+end;
+$storage$;
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- 8. Realtime (solo las tablas que aún no estén publicadas)

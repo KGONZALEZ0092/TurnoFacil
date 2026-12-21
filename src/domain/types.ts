@@ -45,10 +45,15 @@ export interface Zone {
   id: Id;
   name: string;
   sortOrder: number;
+  /** Foto o plano de fondo de la zona (se estira al lienzo para que las mesas, en %, casen igual en cualquier pantalla). */
+  backgroundUrl: string | null;
+  /** Opacidad de la foto de fondo (10–100). */
+  backgroundOpacity: number;
 }
 
 export type ElementShape = "square" | "rect" | "circle" | "bar" | "wall" | "column";
-export type ElementStyle = "standard" | "wood" | "contrast";
+/** Color del elemento en el plano (en servicio, el relleno de las mesas sigue mostrando su estado). */
+export type ElementStyle = "standard" | "wood" | "contrast" | "blue" | "green" | "terracotta" | "purple" | "grey" | "sand";
 export type TableStatus = "free" | "occupied" | "bill_requested" | "cleaning";
 
 /** Mesa, barra, pared o columna del plano. Coordenadas en % (0–100) del lienzo de la zona. */

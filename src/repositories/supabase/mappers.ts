@@ -72,8 +72,17 @@ export interface ZoneRow {
   id: string;
   name: string;
   sort_order: number;
+  background_url?: string | null;
+  background_opacity?: number | null;
 }
-export const toZone = (r: ZoneRow): Zone => ({ id: r.id, name: r.name, sortOrder: r.sort_order });
+export const ZONE_COLUMNS = "id, name, sort_order, background_url, background_opacity";
+export const toZone = (r: ZoneRow): Zone => ({
+  id: r.id,
+  name: r.name,
+  sortOrder: r.sort_order,
+  backgroundUrl: r.background_url ?? null,
+  backgroundOpacity: r.background_opacity ?? 60,
+});
 
 /** Tabla `tables` (mesas, barras, paredes y columnas del plano). */
 export interface FloorElementRow {

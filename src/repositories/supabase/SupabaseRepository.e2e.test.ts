@@ -52,6 +52,12 @@ describe.skipIf(!URL_ || !SECRET)("SupabaseRepository contra el esquema real (Po
     const m1 = floor.find((e) => e.label === "M1")!;
     const m2 = floor.find((e) => e.label === "M2")!;
 
+    // Color de mesa y transparencia de la foto de fondo (la subida a Storage no existe en local).
+    const colored = await owner.saveFloorLayout(zone.id, floor.map((e) => (e.id === m2.id ? { ...e, style: "terracotta" } : e)));
+    expect(colored.find((e) => e.id === m2.id)?.style).toBe("terracotta");
+    expect(await owner.setZoneBackground(zone.id, { opacity: 40 })).toMatchObject({ backgroundOpacity: 40, backgroundUrl: null });
+    await expect(owner.setZoneBackground(zone.id, { opacity: 5 })).rejects.toMatchObject({ code: "invalid" });
+
     // Carta y equipo.
     const cana = await owner.upsertMenuItem({ name: "Caña", category: "drinks", priceCents: 260, station: "bar" });
     const bravas = await owner.upsertMenuItem({ name: "Bravas", category: "tapas", priceCents: 750, station: "kitchen" });

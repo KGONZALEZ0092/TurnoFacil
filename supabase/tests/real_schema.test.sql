@@ -264,6 +264,18 @@ set role authenticated;
 select pg_temp.expect_error($$ select public.seat_reservation(current_setting('tf.res_any')::uuid, current_setting('tf.m1')::uuid) $$, '%no encontrada%');
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
 
+-- ── Plano: colores y foto de fondo ───────────────────────────────────────────
+update public.zones set background_url = 'https://x/y.jpg', background_opacity = 40 where restaurant_id = current_setting('tf.rid')::uuid;
+select pg_temp.check((select count(*) = 0 from public.zones where background_url is not null), 'el camarero no cambia la foto de fondo');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+update public.zones set background_url = 'https://x/y.jpg', background_opacity = 40 where restaurant_id = current_setting('tf.rid')::uuid and sort_order = 0;
+select pg_temp.check((select background_opacity = 40 from public.zones where restaurant_id = current_setting('tf.rid')::uuid and sort_order = 0), 'el gerente pone la foto de fondo de una zona');
+select pg_temp.expect_error($$ update public.zones set background_opacity = 5 $$, '%violates check%');
+update public.tables set style = 'terracotta' where id = current_setting('tf.m1')::uuid;
+select pg_temp.check((select style = 'terracotta' from public.tables where id = current_setting('tf.m1')::uuid), 'colores nuevos de mesa');
+select pg_temp.expect_error($$ update public.tables set style = 'fucsia' where id = current_setting('tf.m1')::uuid $$, '%violates check%');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
+
 -- ── Carta QR en las mesas (cliente sin cuenta) ──────────────────────────────
 reset role;
 select set_config('tf.cana', (select id::text from public.menu_items where name = 'Caña' and restaurant_id = current_setting('tf.rid')::uuid), false);

@@ -1,3 +1,4 @@
+import { validateZoneBackground } from "../../domain/floor";
 import type { PostgrestError, RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
 import { computeSettlement, linesSubtotal, summarizePayments } from "../../domain/checkout";
 import { normalizeElement } from "../../domain/floor";
@@ -5,7 +6,7 @@ import { linkStatus } from "../../domain/types";
 import { bindDeviceWithToken, confirmManagerBinding, getManagerBindRequest } from "./session";
 import { distributeTips } from "../../domain/tips";
 import { MAX_GUESTS, resolveModifiers, sameModifiers, sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
-import { GUEST_REQUEST_COLUMNS, RESTAURANT_COLUMNS, toGuestRequest, type GuestRequestRow } from "./mappers";
+import { ZONE_COLUMNS, GUEST_REQUEST_COLUMNS, RESTAURANT_COLUMNS, toGuestRequest, type GuestRequestRow } from "./mappers";
 import type { GuestRequest, TableMenuLink } from "../../domain/guest";
 import {
   reservationConflicts,
@@ -130,6 +131,8 @@ const REALTIME_TABLES: Record<string, ChangedEntity> = {
   menu_items: "menu",
 };
 
+const FLOOR_BUCKET = "floor-plans";
+
 const PRINTED_LABEL: Record<DeviceRole, string> = { waiter: "QR Sala", kitchen: "QR Cocina / Barra", manager: "QR Gerente" };
 
 const ERROR_CODES: Record<string, RepositoryErrorCode> = {
@@ -226,9 +229,38 @@ export class SupabaseRepository implements Repository {
 
   async listZones(): Promise<Zone[]> {
     const rows = await this.run(
-      this.db.from("zones").select("id, name, sort_order").eq("restaurant_id", this.restaurantId).order("sort_order").returns<ZoneRow[]>(),
+      this.db.from("zones").select(ZONE_COLUMNS).eq("restaurant_id", this.restaurantId).order("sort_order").returns<ZoneRow[]>(),
     );
     return rows.map(toZone);
+  }
+
+  /** Fotos de fondo: bucket público `floor-plans`, carpeta por local (solo el gerente escribe en la suya). */
+  async setZoneBackground(zoneId: Id, input: { image?: Blob | null; opacity?: number }): Promise<Zone> {
+    const error = validateZoneBackground(input);
+    if (error) throw new RepositoryError("invalid", error);
+    const current = await this.run(
+      this.db.from("zones").select(ZONE_COLUMNS).eq("restaurant_id", this.restaurantId).eq("id", zoneId).single<ZoneRow>(),
+    );
+    const patch: Record<string, unknown> = {};
+    if (input.opacity !== undefined) patch.background_opacity = input.opacity;
+    if (input.image !== undefined) {
+      if (input.image) {
+        const ext = input.image.type === "image/png" ? "png" : input.image.type === "image/webp" ? "webp" : "jpg";
+        const path = `${this.restaurantId}/${zoneId}-${crypto.randomUUID()}.${ext}`;
+        const up = await this.db.storage.from(FLOOR_BUCKET).upload(path, input.image, { contentType: input.image.type, upsert: false });
+        if (up.error) throw new RepositoryError("invalid", `No se pudo subir la foto: ${up.error.message}`);
+        patch.background_url = this.db.storage.from(FLOOR_BUCKET).getPublicUrl(path).data.publicUrl;
+      } else {
+        patch.background_url = null;
+      }
+    }
+    const row = await this.run(
+      this.db.from("zones").update(patch).eq("restaurant_id", this.restaurantId).eq("id", zoneId).select(ZONE_COLUMNS).single<ZoneRow>(),
+    );
+    // La foto anterior ya no se usa: se borra (si falla, solo queda un fichero huérfano).
+    const old = current.background_url?.split(`/${FLOOR_BUCKET}/`)[1];
+    if (input.image !== undefined && old) await this.db.storage.from(FLOOR_BUCKET).remove([decodeURIComponent(old)]).catch(() => undefined);
+    return toZone(row);
   }
 
   async listFloorElements(zoneId?: Id): Promise<FloorElement[]> {

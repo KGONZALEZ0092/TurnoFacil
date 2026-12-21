@@ -4,6 +4,8 @@ import {
   formatEur as fmtEur,
   isStructuralShape,
   kdsSeverity,
+  duplicateElement,
+  nextLabel,
   normalizeElement,
   parseEurToCents,
   snapPct,
@@ -16,6 +18,9 @@ import { DeviceAccessPanel } from "./features/devices/DeviceAccessPanel";
 import { QrSheet } from "./features/devices/QrSheet";
 import { OnboardingForm } from "./features/onboarding/OnboardingForm";
 import { WelcomeGuide } from "./features/onboarding/WelcomeGuide";
+import { ElementStylePanel } from "./features/floor/ElementStylePanel";
+import { ZoneBackgroundControls } from "./features/floor/ZoneBackgroundControls";
+import { STYLE_SWATCH, styleFill } from "./features/floor/palette";
 import { OfflineStatusBar } from "./features/offline/OfflineStatusBar";
 import { TeamPanel } from "./features/team/TeamPanel";
 import { KioskScreen } from "./features/team/KioskScreen";
@@ -95,27 +100,11 @@ const SHAPE_OPTIONS = [
   { id: "column", label: "Columna", defaultSeats: 0, defaultW: 8, defaultH: 11 },
 ];
 
-const STYLE_OPTIONS = [
-  { id: "standard", label: "Estándar" },
-  { id: "wood", label: "Madera" },
-  { id: "contrast", label: "Alto contraste" },
-];
-
 const SIZE_PRESETS = [
   { id: "sm", label: "Pequeña", wPct: 12, hPct: 15 },
   { id: "md", label: "Media", wPct: 17, hPct: 19 },
   { id: "lg", label: "Grande", wPct: 25, hPct: 22 },
 ];
-
-const getStyleClasses = (style) => {
-  if (style === "wood") {
-    return "bg-amber-100/90 border-amber-700/70 text-amber-950 dark:bg-amber-950/60 dark:border-amber-500/70 dark:text-amber-100";
-  }
-  if (style === "contrast") {
-    return "bg-slate-800 border-slate-950 text-white dark:bg-slate-100 dark:border-white dark:text-slate-950";
-  }
-  return "";
-};
 
 const STATUS_META = {
   free: { label: "Libre", bg: "bg-emerald-50 border-emerald-300 text-emerald-900 dark:bg-emerald-950/40 dark:border-emerald-700 dark:text-emerald-200" },
@@ -383,6 +372,7 @@ export default function App({ production = null } = {}) {
   // Plano y zonas
   const [zoneIdState, setZoneId] = useState(null);
   const zoneId = zoneIdState ?? zones[0]?.id ?? null;
+  const currentZone = zones.find((z) => z.id === zoneId) ?? null;
   const [floorMode, setFloorMode] = useState("service"); // 'service' | 'edit'
   // Borrador local del plano mientras se edita (null en modo servicio).
   const [floorDraft, setFloorDraft] = useState(null);
@@ -758,6 +748,15 @@ export default function App({ production = null } = {}) {
       setGroupSelectIds([]);
       setJoinMode(false);
     }
+  };
+
+  const handleDuplicateElement = (el) => {
+    if (floorMode !== "edit" || accessRole !== "manager" || !floorDraft) return;
+    pushUndo(tables);
+    const copy = duplicateElement(el, `new_${Date.now()}`, nextLabel(el.label, floorDraft.map((t) => t.label)));
+    setFloorDraft((prev) => [...prev, copy]);
+    setSelectedEditId(copy.id);
+    showToast(`${copy.label} añadida`);
   };
 
   // Añadir nueva mesa en modo editar plano
@@ -1703,6 +1702,10 @@ export default function App({ production = null } = {}) {
                 </div>
               </div>
 
+              {floorMode === "edit" && accessRole === "manager" && currentZone && (
+                <ZoneBackgroundControls zone={currentZone} onToast={showToast} />
+              )}
+
               {floorMode === "service" && joinMode && (
                 <p className="rounded-xl bg-indigo-50 p-3 text-sm font-bold text-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-200">
                   Toca las mesas que quieres unir y pulsa «Unir».
@@ -1769,6 +1772,17 @@ export default function App({ production = null } = {}) {
                       : undefined
                   }
                 >
+                  {currentZone?.backgroundUrl && (
+                    <img
+                      src={currentZone.backgroundUrl}
+                      alt=""
+                      aria-hidden="true"
+                      data-testid="zone-background-image"
+                      draggable={false}
+                      className="pointer-events-none absolute inset-0 h-full w-full select-none object-fill"
+                      style={{ opacity: currentZone.backgroundOpacity / 100 }}
+                    />
+                  )}
                   {visibleTables.map((table) => {
                     const meta = STATUS_META[table.status] || STATUS_META.free;
                     const lines = tickets[table.id]?.lines || [];
@@ -1777,7 +1791,8 @@ export default function App({ production = null } = {}) {
                     const isGrpSelected = groupSelectIds.includes(table.id);
                     const isSelectedEdit = floorMode === "edit" && selectedEditId === table.id;
                     const isStructural = isStructuralShape(table.shape);
-                    const customStyle = getStyleClasses(table.style);
+                    const customStyle = floorMode === "edit" || isStructural ? styleFill(table.style) : "";
+                    const stripe = floorMode !== "edit" && !isStructural && table.style && table.style !== "standard" ? STYLE_SWATCH[table.style] : null;
                     const shapeCls =
                       table.shape === "circle"
                         ? "rounded-full"
@@ -1813,6 +1828,9 @@ export default function App({ production = null } = {}) {
                         } ${floorMode === "edit" ? "cursor-grab active:cursor-grabbing" : isStructural ? "cursor-default" : "cursor-pointer"}`}
                       >
                         <SeatRing seats={table.seats} shape={table.shape} visible={showSeats} />
+                        {stripe && (
+                          <span aria-hidden="true" className={`pointer-events-none absolute inset-x-[18%] top-1 h-1.5 rounded-full border ${stripe}`} />
+                        )}
                         <div style={{ transform: `rotate(${-table.rotationDeg}deg)` }} className="relative z-10 text-center">
                           <div className="text-xs font-black sm:text-sm">{grp ? grp.label : table.label}</div>
                           {!isStructural && (
@@ -1900,25 +1918,11 @@ export default function App({ production = null } = {}) {
                           </div>
                         </div>
 
-                        <div>
-                          <label className="mb-1 block font-bold">Estilo visual</label>
-                          <div className="grid grid-cols-3 gap-1.5">
-                            {STYLE_OPTIONS.map((st) => (
-                              <button
-                                key={st.id}
-                                type="button"
-                                onClick={() => updateTableElement(selectedEditElement.id, { style: st.id })}
-                                className={`min-h-10 rounded-lg border px-2 py-2 font-bold ${
-                                  (selectedEditElement.style || "standard") === st.id
-                                    ? "border-indigo-600 bg-indigo-50 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200"
-                                    : "border-slate-200 dark:border-slate-700"
-                                }`}
-                              >
-                                {st.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
+                        <ElementStylePanel
+                          element={selectedEditElement}
+                          onChange={(patch, undo) => updateTableElement(selectedEditElement.id, patch, undo)}
+                          onDuplicate={() => handleDuplicateElement(selectedEditElement)}
+                        />
 
                         <div>
                           <div className="mb-1 flex items-center justify-between font-bold">
@@ -2079,6 +2083,14 @@ export default function App({ production = null } = {}) {
                         Borrar
                       </button>
                     </div>
+                  </div>
+                  <div className="mt-3">
+                    <ElementStylePanel
+                      compact
+                      element={selectedEditElement}
+                      onChange={(patch, undo) => updateTableElement(selectedEditElement.id, patch, undo)}
+                      onDuplicate={() => handleDuplicateElement(selectedEditElement)}
+                    />
                   </div>
                   {deleteBlockedId === selectedEditElement.id && (
                     <p className="mt-2 text-[11px] font-bold text-rose-700 dark:text-rose-300">

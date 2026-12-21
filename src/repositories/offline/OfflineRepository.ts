@@ -313,6 +313,7 @@ export class OfflineRepository implements Repository {
   getRestaurant() {
     return this.read("getRestaurant", [], () => this.inner.getRestaurant());
   }
+  setZoneBackground: Repository["setZoneBackground"] = (zoneId, input) => this.inner.setZoneBackground(zoneId, input);
   listZones() {
     return this.read("listZones", [], () => this.inner.listZones());
   }

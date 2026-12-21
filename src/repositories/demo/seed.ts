@@ -210,8 +210,8 @@ export function createDemoState(now: number = Date.now()): DemoState {
       guestOrdering: "confirm",
     },
     zones: [
-      { id: "salon", name: "Salón Interior", sortOrder: 0 },
-      { id: "terraza", name: "Terraza", sortOrder: 1 },
+      { id: "salon", name: "Salón Interior", sortOrder: 0, backgroundUrl: null, backgroundOpacity: 60 },
+      { id: "terraza", name: "Terraza", sortOrder: 1, backgroundUrl: null, backgroundOpacity: 60 },
     ],
     elements: [
       el({ id: "m1", zoneId: "salon", label: "M1", shape: "square", style: "standard", seats: 4, xPct: 8, yPct: 12, wPct: 16, hPct: 18, status: "occupied" }),
@@ -373,8 +373,8 @@ export function createNewRestaurantState(input: {
   return {
     restaurant: { id: input.restaurantId, name: input.name, alertMinutes: 12, hasKitchenDisplay: true, tipSplitMode: "hours", guestOrdering: "confirm" },
     zones: [
-      { id: "salon", name: "Salón Interior", sortOrder: 0 },
-      { id: "terraza", name: "Terraza", sortOrder: 1 },
+      { id: "salon", name: "Salón Interior", sortOrder: 0, backgroundUrl: null, backgroundOpacity: 60 },
+      { id: "terraza", name: "Terraza", sortOrder: 1, backgroundUrl: null, backgroundOpacity: 60 },
     ],
     elements: [
       el({ id: "m1", zoneId: "salon", label: "M1", shape: "square", seats: 4, xPct: 10, yPct: 14, wPct: 16, hPct: 18 }),

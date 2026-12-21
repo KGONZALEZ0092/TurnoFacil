@@ -57,6 +57,11 @@ export interface Repository {
 
   // Plano
   listZones(): Promise<Zone[]>;
+  /**
+   * Foto de fondo de una zona (solo gerente): `image` (JPEG/PNG/WebP, máx. 2 MB; la UI la reduce antes)
+   * la pone, `null` la quita; `opacity` (10–100) cambia su transparencia.
+   */
+  setZoneBackground(zoneId: Id, input: { image?: Blob | null; opacity?: number }): Promise<Zone>;
   listFloorElements(zoneId?: Id): Promise<FloorElement[]>;
   /** Guarda el plano completo de una zona (alta, cambios y bajas). Rechaza borrar mesas con comanda abierta. */
   saveFloorLayout(zoneId: Id, elements: FloorElement[]): Promise<FloorElement[]>;

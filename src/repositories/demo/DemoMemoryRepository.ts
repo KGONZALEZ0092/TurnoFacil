@@ -1,5 +1,5 @@
 import { computeSettlement, linesSubtotal, summarizePayments } from "../../domain/checkout";
-import { isServiceable, normalizeElement } from "../../domain/floor";
+import { isServiceable, normalizeElement, validateZoneBackground } from "../../domain/floor";
 import { distributeTips } from "../../domain/tips";
 import {
   buildRotaShift,
@@ -90,6 +90,14 @@ import {
   type GuestRequestStatus,
   type TableMenuLink,
 } from "../../domain/guest";
+
+/** La demo guarda la foto de fondo en memoria como data URL. */
+async function blobToDataUrl(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return `data:${blob.type};base64,${btoa(bin)}`;
+}
 
 const PRINTED_LABEL: Record<DeviceRole, string> = { waiter: "QR Sala", kitchen: "QR Cocina / Barra", manager: "QR Gerente" };
 const DEFAULT_DEVICE_LABEL: Record<DeviceRole, string> = { waiter: "Móvil sala", kitchen: "Pantalla cocina", manager: "Dispositivo gerente" };
@@ -263,6 +271,18 @@ export class DemoMemoryRepository implements Repository, OnboardingService, Gues
 
   async listZones(): Promise<Zone[]> {
     return clone([...this.state.zones].sort((a, b) => a.sortOrder - b.sortOrder));
+  }
+
+  async setZoneBackground(zoneId: Id, input: { image?: Blob | null; opacity?: number }): Promise<Zone> {
+    const zone = this.state.zones.find((z) => z.id === zoneId);
+    if (!zone) throw new RepositoryError("not_found", "Zona no encontrada");
+    const error = validateZoneBackground(input);
+    if (error) throw new RepositoryError("invalid", error);
+    // En la demo la foto se queda en memoria (como data URL); en producción va a Storage.
+    if (input.image !== undefined) zone.backgroundUrl = input.image ? await blobToDataUrl(input.image) : null;
+    if (input.opacity !== undefined) zone.backgroundOpacity = input.opacity;
+    this.emit("floor");
+    return clone(zone);
   }
 
   async listFloorElements(zoneId?: Id): Promise<FloorElement[]> {
