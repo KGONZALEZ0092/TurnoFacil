@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { createPortal } from "react-dom";
 import { Printer, X } from "lucide-react";
-import { RECEIPT_DISCLAIMER, formatEur, type ReceiptData } from "../../domain";
+import { RECEIPT_DISCLAIMER, formatEur, receiptDue, type ReceiptData } from "../../domain";
 
 const METHOD_LABEL = { cash: "Efectivo", card: "Tarjeta", mixed: "Mixto" } as const;
 type Width = 58 | 80;
@@ -40,10 +40,35 @@ export function Receipt({ data, width }: { data: ReceiptData; width: Width }) {
         </div>
       ))}
       <div className="my-2 border-t border-dashed border-black" />
-      <div className={`${row} font-bold`}>
-        <span>{data.payment ? "Consumo" : "TOTAL"}</span>
-        <span>{formatEur(data.subtotalCents)}</span>
-      </div>
+      {!data.payment && (data.discount || data.paidBeforeCents) ? (
+        <>
+          <div className={row}>
+            <span>Consumo</span>
+            <span>{formatEur(data.subtotalCents)}</span>
+          </div>
+          {data.discount && (
+            <div className={row}>
+              <span>Descuento {data.discount.pct} %</span>
+              <span>−{formatEur(data.discount.cents)}</span>
+            </div>
+          )}
+          {!!data.paidBeforeCents && (
+            <div className={row}>
+              <span>Ya pagado</span>
+              <span>−{formatEur(data.paidBeforeCents)}</span>
+            </div>
+          )}
+          <div className={`${row} text-[1.2em] font-bold`}>
+            <span>TOTAL</span>
+            <span>{formatEur(receiptDue(data))}</span>
+          </div>
+        </>
+      ) : (
+        <div className={`${row} font-bold`}>
+          <span>{data.payment ? "Consumo" : "TOTAL"}</span>
+          <span>{formatEur(data.subtotalCents)}</span>
+        </div>
+      )}
       {data.payment && (
         <>
           {data.payment.tipCents > 0 && (

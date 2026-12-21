@@ -1,6 +1,11 @@
 import { useMemo, useState } from "react";
 import { Check, EyeOff, Eye, Pencil, Plus, Trash2, X } from "lucide-react";
 import { MENU_CATEGORIES, STATION_LABEL, formatEur, type MenuCategory, type MenuItem, type Station } from "../../domain";
+import { ALLERGENS, defaultCourse } from "../../domain/menu";
+import { COURSES } from "../../domain/order";
+import type { Allergen, Course, ModifierGroup } from "../../domain/types";
+import { AllergenChips } from "../orders/AllergenChips";
+import { ModifierGroupsEditor, type GroupDraft } from "./ModifierGroupsEditor";
 import { repoErrorMessage, useRepoQuery, useRepository } from "../../repositories/react";
 
 /** Convierte lo tecleado ("2,5", "2.50", "3") a céntimos; null si no es un precio válido. */
@@ -21,6 +26,34 @@ interface Draft {
   /** El usuario eligió destino a mano: no lo cambiamos al cambiar de categoría. */
   stationTouched: boolean;
   active: boolean;
+  allergens: Allergen[];
+  course: Course | null;
+  courseTouched: boolean;
+  groups: GroupDraft[];
+}
+
+const groupsFrom = (groups: readonly ModifierGroup[]): GroupDraft[] =>
+  groups.map((g) => ({
+    id: g.id,
+    name: g.name,
+    required: g.min > 0,
+    max: g.max,
+    options: g.options.map((o) => ({ id: o.id, name: o.name, price: o.priceCents ? centsToInput(o.priceCents) : "" })),
+  }));
+
+/** Borrador → grupos de la carta; null si algún suplemento no es un precio. */
+function groupsTo(groups: GroupDraft[]): ModifierGroup[] | null {
+  const out: ModifierGroup[] = [];
+  for (const g of groups) {
+    const options = [];
+    for (const o of g.options) {
+      const priceCents = o.price.trim() === "" ? 0 : parsePriceInput(o.price.replace(/^\+/, ""));
+      if (priceCents === null) return null;
+      options.push({ id: o.id, name: o.name.trim(), priceCents });
+    }
+    out.push({ id: g.id, name: g.name.trim(), min: g.required ? 1 : 0, max: Math.min(g.max, options.length), options });
+  }
+  return out;
 }
 
 const emptyDraft = (category: MenuCategory): Draft => ({
@@ -30,6 +63,10 @@ const emptyDraft = (category: MenuCategory): Draft => ({
   station: MENU_CATEGORIES.find((c) => c.id === category)!.defaultStation,
   stationTouched: false,
   active: true,
+  allergens: [],
+  course: defaultCourse(category),
+  courseTouched: false,
+  groups: [],
 });
 
 const draftFrom = (item: MenuItem): Draft => ({
@@ -40,6 +77,10 @@ const draftFrom = (item: MenuItem): Draft => ({
   station: item.station,
   stationTouched: true,
   active: item.active,
+  allergens: [...item.allergens],
+  course: item.course,
+  courseTouched: true,
+  groups: groupsFrom(item.modifierGroups),
 });
 
 const chip = (active: boolean) =>
@@ -79,6 +120,11 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
       setFormError("Escribe el precio en euros, p. ej. 2,50");
       return;
     }
+    const modifierGroups = groupsTo(draft.groups);
+    if (modifierGroups === null) {
+      setFormError("Revisa los suplementos de las opciones (en euros, p. ej. 1,50)");
+      return;
+    }
     setSaving(true);
     try {
       const saved = await repo.upsertMenuItem({
@@ -88,6 +134,9 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
         priceCents,
         station: draft.station,
         active: draft.active,
+        allergens: draft.allergens,
+        course: draft.course,
+        modifierGroups,
       });
       onToast(draft.id ? `${saved.name} actualizado · ${formatEur(saved.priceCents)}` : `${saved.name} añadido a la carta`);
       setDraft(null);
@@ -167,7 +216,12 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
                 type="button"
                 aria-pressed={draft.category === c.id}
                 onClick={() =>
-                  setDraft({ ...draft, category: c.id, station: draft.stationTouched ? draft.station : c.defaultStation })
+                  setDraft({
+                    ...draft,
+                    category: c.id,
+                    station: draft.stationTouched ? draft.station : c.defaultStation,
+                    course: draft.courseTouched ? draft.course : defaultCourse(c.id),
+                  })
                 }
                 className={chip(draft.category === c.id)}
               >
@@ -203,6 +257,47 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
           </div>
         </fieldset>
       </div>
+      <fieldset>
+        <legend className="mb-1 text-xs font-bold">Cuándo sale (por defecto)</legend>
+        <div className="flex flex-wrap gap-1.5">
+          {[{ id: null, label: "Al momento" }, ...COURSES].map((c) => (
+            <button
+              key={String(c.id)}
+              type="button"
+              aria-pressed={draft.course === c.id}
+              onClick={() => setDraft({ ...draft, course: c.id as Course | null, courseTouched: true })}
+              className={chip(draft.course === c.id)}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+        <p className="mt-1 text-[11px] text-slate-500">Segundos y postres esperan en cocina hasta que sala pulse «Marchar».</p>
+      </fieldset>
+      <fieldset>
+        <legend className="mb-1 text-xs font-bold">Alérgenos</legend>
+        <div className="flex flex-wrap gap-1.5">
+          {ALLERGENS.map((a) => {
+            const on = draft.allergens.includes(a.id);
+            return (
+              <button
+                key={a.id}
+                type="button"
+                aria-pressed={on}
+                onClick={() =>
+                  setDraft({ ...draft, allergens: on ? draft.allergens.filter((x) => x !== a.id) : [...draft.allergens, a.id] })
+                }
+                className={`min-h-11 rounded-full border px-3 text-sm font-bold ${
+                  on ? "border-rose-600 bg-rose-600 text-white" : "border-slate-300 dark:border-slate-600"
+                }`}
+              >
+                {a.label}
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>
+      <ModifierGroupsEditor groups={draft.groups} onChange={(groups) => setDraft({ ...draft, groups })} />
       {formError && <p role="alert" className="text-xs font-bold text-rose-700 dark:text-rose-300">{formError}</p>}
       <div className="flex gap-2">
         <button
@@ -272,6 +367,8 @@ export function MenuEditor({ onToast }: { onToast: (msg: string) => void }) {
                         <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
                           <span className="font-black text-slate-900 sm:hidden dark:text-slate-100">{formatEur(item.priceCents)}</span>
                           <span>{STATION_LABEL[item.station]}</span>
+                          {item.modifierGroups.length > 0 && <span className="font-bold text-indigo-700 dark:text-indigo-300">{item.modifierGroups.map((g) => g.name).join(" · ")}</span>}
+                          <AllergenChips allergens={item.allergens} />
                           {!item.active && <span className="rounded-full bg-rose-100 px-2 py-0.5 font-bold text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">Agotado</span>}
                         </div>
                       </div>

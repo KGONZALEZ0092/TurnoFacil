@@ -47,15 +47,26 @@ export interface ReceiptData {
   payment: Pick<Payment, "method" | "tipCents" | "cardCents" | "cashCents" | "totalCents"> | null;
   /** Referencia corta para encontrar el cobro en el histórico. */
   reference: string | null;
+  /** Descuento sobre la cuenta (pre-cuenta) y lo ya cobrado si se dividió. */
+  discount?: { pct: number; cents: Cents } | null;
+  paidBeforeCents?: Cents;
 }
 
-export function buildReceipt(input: Omit<ReceiptData, "lines" | "subtotalCents"> & { lines: readonly TicketLine[]; subtotalCents?: Cents }): ReceiptData {
-  return {
-    ...input,
-    lines: receiptLines(input.lines),
-    subtotalCents: input.subtotalCents ?? linesSubtotal(input.lines),
-  };
+export function buildReceipt(
+  input: Omit<ReceiptData, "lines" | "subtotalCents" | "discount"> & {
+    lines: readonly TicketLine[];
+    subtotalCents?: Cents;
+    discountPct?: number;
+  },
+): ReceiptData {
+  const { discountPct = 0, ...rest } = input;
+  const subtotalCents = input.subtotalCents ?? linesSubtotal(input.lines);
+  const discount = discountPct > 0 && !input.payment ? { pct: discountPct, cents: Math.round((subtotalCents * discountPct) / 100) } : null;
+  return { ...rest, lines: receiptLines(input.lines), subtotalCents, discount };
 }
+
+/** Lo que pone «TOTAL» en una pre-cuenta: consumo − descuento − lo ya cobrado. */
+export const receiptDue = (d: ReceiptData): Cents => Math.max(0, d.subtotalCents - (d.discount?.cents ?? 0) - (d.paidBeforeCents ?? 0));
 
 /** Referencia corta y legible de un cobro (últimos 6 caracteres del id, en mayúsculas). */
 export const paymentReference = (paymentId: string) => paymentId.replace(/[^a-zA-Z0-9]/g, "").slice(-6).toUpperCase();

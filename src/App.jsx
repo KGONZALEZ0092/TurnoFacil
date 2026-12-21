@@ -4,7 +4,6 @@ import {
   formatEur as fmtEur,
   isStructuralShape,
   kdsSeverity,
-  linesSubtotal,
   normalizeElement,
   parseEurToCents,
   snapPct,
@@ -24,6 +23,13 @@ import { ClockButton } from "./features/team/ClockButton";
 import { OrderHistory } from "./features/orders/OrderHistory";
 import { SettingsPanel } from "./features/settings/SettingsPanel";
 import { ReceiptDialog } from "./features/receipt/ReceiptDialog";
+import { ModifierPicker } from "./features/orders/ModifierPicker";
+import { TicketLines } from "./features/orders/TicketLines";
+import { SplitBill, rememberSharePaid } from "./features/orders/SplitBill";
+import { AllergenChips } from "./features/orders/AllergenChips";
+import { PickupBar } from "./features/orders/PickupBar";
+import { isHeld, isOnKds, kitchenStartedAt, planCheckout, ticketTotals } from "./domain/order";
+import { modifiersLabel } from "./domain/menu";
 import { buildReceipt } from "./domain";
 import { DEMO_RESTAURANT_ID } from "./repositories/demo/seed";
 import {
@@ -435,7 +441,12 @@ export default function App({ production = null } = {}) {
     [activeTable, tickets]
   );
 
-  const activeSubtotal = useMemo(() => linesSubtotal(activeLines), [activeLines]);
+  const activeTicket = activeTable ? tickets[activeTable.id] ?? null : null;
+  // Lo que queda por cobrar: sin invitaciones ni anulaciones, con descuento y restando lo ya cobrado.
+  const activeSubtotal = useMemo(() => (activeTicket ? ticketTotals(activeTicket).remainingCents : 0), [activeTicket]);
+  const activeHasLines = activeLines.some((l) => l.voidReason === null);
+  const [splitChoice, setSplitChoice] = useState(null);
+  const checkoutAmount = splitChoice ? splitChoice.amountCents : activeSubtotal;
   const [preBillOpen, setPreBillOpen] = useState(false);
 
   const draftCount = useMemo(
@@ -450,14 +461,16 @@ export default function App({ production = null } = {}) {
     () =>
       computeSettlement({
         method: payMethod,
-        subtotalCents: activeSubtotal,
+        subtotalCents: checkoutAmount,
         tipCents: tipCentsPreview,
         cardCents: parseEurToCents(cardEurInput),
         cashGivenCents: parseEurToCents(cashReceivedEur),
       }),
-    [payMethod, activeSubtotal, tipCentsPreview, cardEurInput, cashReceivedEur]
+    [payMethod, checkoutAmount, tipCentsPreview, cardEurInput, cashReceivedEur]
   );
-  const { totalCents: totalPreview, remainingCents, changeCents, settled: isPaymentSettled } = settlement;
+  const { totalCents: totalPreview, remainingCents, changeCents } = settlement;
+  // Todo invitado (0 €) también se puede cerrar.
+  const isPaymentSettled = !splitChoice?.error && (settlement.settled || (checkoutAmount === 0 && !splitChoice?.part));
 
   const enterRole = useCallback(
     async (role, viaDevice = false) => {
@@ -529,12 +542,28 @@ export default function App({ production = null } = {}) {
     setPendingNote(null);
     setCustomNoteOpen(false);
   }, [activeTableId, category]);
+  // Producto con opciones (punto, tamaño, extras): primero se eligen.
+  const [pickerItem, setPickerItem] = useState(null);
   const addMenuItemToTable = useCallback(
-    async (tableId, item) => {
+    async (tableId, item, picked, forcePicker = false) => {
+      // Solo se pregunta si hay algo obligatorio (p. ej. el punto); lo opcional, con el botón «Opciones».
+      if (!picked && (forcePicker || item.modifierGroups.some((g) => g.min > 0))) {
+        setPickerItem(item);
+        return;
+      }
       const note = pendingNote;
       setPendingNote(null);
       setCustomNoteOpen(false);
-      await runAction(() => repo.addLine(tableId, item.id, { staffId: activeStaff?.id, note: note ?? undefined }), note ? `${item.name} · ${note}` : undefined);
+      setPickerItem(null);
+      await runAction(
+        () =>
+          repo.addLine(tableId, item.id, {
+            staffId: activeStaff?.id,
+            note: note ?? undefined,
+            ...(picked && { modifiers: picked.modifiers, course: picked.course }),
+          }),
+        note ? `${item.name} · ${note}` : undefined
+      );
     },
     [repo, runAction, activeStaff, pendingNote]
   );
@@ -558,12 +587,15 @@ export default function App({ production = null } = {}) {
     setTipEurInput("0.00");
     setCardEurInput((activeSubtotal / 100).toFixed(2));
     setCashReceivedEur("0.00");
+    setSplitChoice(null);
     setCheckoutOpen(true);
   }, [activeSubtotal]);
 
   const confirmCheckout = useCallback(async () => {
-    if (!activeTable || !isPaymentSettled) return;
+    if (!activeTable || !activeTicket || !isPaymentSettled) return;
     const label = activeTable.label;
+    const part = splitChoice?.part;
+    const plan = planCheckout(activeTicket, part);
     const payment = await runAction(() =>
       repo.checkoutTable({
         tableId: activeTable.id,
@@ -572,13 +604,20 @@ export default function App({ production = null } = {}) {
         cardCents: parseEurToCents(cardEurInput),
         cashGivenCents: parseEurToCents(cashReceivedEur),
         staffId: activeStaff?.id,
+        part,
+        clientOpId: crypto.randomUUID(),
       })
     );
     if (!payment) return;
     setCheckoutOpen(false);
+    if (plan.ok && !plan.closes) {
+      if (part && "amountCents" in part) rememberSharePaid(activeTicket.id);
+      showToast(`Cobrado ${fmtEur(payment.subtotalCents)} · quedan ${fmtEur(Math.max(0, activeSubtotal - payment.subtotalCents))}`);
+      return;
+    }
     setActiveTableId(null);
     showToast(`Mesa ${label} cobrada · Limpieza`);
-  }, [activeTable, isPaymentSettled, repo, runAction, payMethod, tipCentsPreview, cardEurInput, cashReceivedEur, activeStaff, showToast]);
+  }, [activeTable, activeTicket, isPaymentSettled, splitChoice, activeSubtotal, repo, runAction, payMethod, tipCentsPreview, cardEurInput, cashReceivedEur, activeStaff, showToast]);
 
   // ── Edición del plano (borrador local + deshacer) ─────────────────────────
   const beginFloorEdit = useCallback(() => {
@@ -1459,6 +1498,14 @@ export default function App({ production = null } = {}) {
           </div>
         </header>
         <OfflineStatusBar />
+        {hasKitchenDisplay && view === "floor" && (accessRole === "waiter" || accessRole === "manager") && !activeTableId && (
+          <PickupBar
+            tickets={openTickets}
+            tables={repoTables}
+            staffId={accessRole === "waiter" ? activeStaff?.id ?? null : null}
+            onToast={showToast}
+          />
+        )}
 
         {/* Contenido */}
         <main className="mx-auto max-w-6xl p-4">
@@ -1619,7 +1666,7 @@ export default function App({ production = null } = {}) {
                     .map((table) => {
                       const meta = STATUS_META[table.status] || STATUS_META.free;
                       const ticket = tickets[table.id];
-                      const subtotal = (ticket?.lines || []).reduce((a, l) => a + l.priceCents * l.qty, 0);
+                      const subtotal = ticket ? ticketTotals(ticket).remainingCents : 0;
                       const grp = tableGroups.find((g) => g.memberIds.includes(table.id));
                       const selected = groupSelectIds.includes(table.id);
                       const minutes = ticket ? Math.max(0, Math.floor((Date.now() - Date.parse(ticket.openedAt)) / 60000)) : null;
@@ -1665,7 +1712,7 @@ export default function App({ production = null } = {}) {
                   {visibleTables.map((table) => {
                     const meta = STATUS_META[table.status] || STATUS_META.free;
                     const lines = tickets[table.id]?.lines || [];
-                    const subtotal = lines.reduce((a, l) => a + l.priceCents * l.qty, 0);
+                    const subtotal = tickets[table.id] ? ticketTotals(tickets[table.id]).remainingCents : 0;
                     const grp = tableGroups.find((g) => g.memberIds.includes(table.id));
                     const isGrpSelected = groupSelectIds.includes(table.id);
                     const isSelectedEdit = floorMode === "edit" && selectedEditId === table.id;
@@ -2039,17 +2086,22 @@ export default function App({ production = null } = {}) {
                 }
               >
                 {repoTables
-                  .filter((t) => (tickets[t.id]?.lines || []).some((l) => l.status !== "draft"))
+                  .filter((t) => (tickets[t.id]?.lines || []).some(isOnKds))
                   .map((t) => {
-                    const sentAt = tickets[t.id]?.lastSentAt;
-                    const items = (tickets[t.id]?.lines || []).filter(
+                    const lines = tickets[t.id]?.lines || [];
+                    // Lo que espera a «Marchar» (segundos, postres) y lo anulado no se cocina todavía.
+                    const items = lines.filter(
                       (l) =>
-                        l.status !== "draft" &&
+                        isOnKds(l) &&
                         (kdsStation === "all" || l.station === kdsStation) &&
                         (!kdsHideReady || l.status !== "ready")
                     );
                     if (items.length === 0) return null;
                     const pending = items.filter((l) => l.status === "sent");
+                    // El semáforo cuenta desde lo pendiente más antiguo (desde que se marchó).
+                    const starts = (pending.length ? pending : items).map(kitchenStartedAt).filter(Boolean).sort();
+                    const sentAt = starts[0] ?? tickets[t.id]?.lastSentAt;
+                    const heldCount = lines.filter((l) => isHeld(l) && (kdsStation === "all" || l.station === kdsStation)).reduce((a, l) => a + l.qty, 0);
                     if (kdsOnlyDelayed && (pending.length === 0 || !sentAt || kdsSeverity(sentAt, alertMinutes) === "on_time")) return null;
                     const isExpanded = Boolean(expandedKdsIds[t.id]);
                     return (
@@ -2081,9 +2133,19 @@ export default function App({ production = null } = {}) {
                                   : "border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800/40"
                               }`}
                             >
-                              <span className="font-extrabold">
-                                {l.qty}× {l.name}
-                                {l.note && <span className="ml-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">({l.note})</span>}
+                              <span className="min-w-0">
+                                <span className="font-extrabold">
+                                  {l.qty}× {l.name}
+                                  {l.note && <span className="ml-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">({l.note})</span>}
+                                </span>
+                                {l.modifiers.length > 0 && (
+                                  <span className="block text-sm font-bold text-indigo-700 dark:text-indigo-300">{modifiersLabel(l.modifiers)}</span>
+                                )}
+                                {l.allergens.length > 0 && (
+                                  <span className="mt-0.5 block">
+                                    <AllergenChips allergens={l.allergens} size="md" />
+                                  </span>
+                                )}
                               </span>
                               <span className="rounded-lg bg-slate-100 px-3 py-2 text-sm font-black uppercase dark:bg-slate-800">
                                 {l.status === "ready" ? "Reabrir" : "Lista"}
@@ -2091,6 +2153,11 @@ export default function App({ production = null } = {}) {
                             </button>
                           ))}
                         </div>
+                        {heldCount > 0 && (
+                          <p className="mt-2 rounded-lg bg-sky-50 px-3 py-2 text-sm font-bold text-sky-800 dark:bg-sky-950/40 dark:text-sky-200">
+                            + {heldCount} esperando a que sala diga «Marchar»
+                          </p>
+                        )}
                       </div>
                     );
                   })}
@@ -2200,6 +2267,8 @@ export default function App({ production = null } = {}) {
               lines: activeLines,
               payment: null,
               reference: null,
+              discountPct: activeTicket?.discountPct ?? 0,
+              paidBeforeCents: activeTicket?.paidCents ?? 0,
             })}
             onClose={() => setPreBillOpen(false)}
           />
@@ -2294,63 +2363,56 @@ export default function App({ production = null } = {}) {
                 {menuItems.filter((m) => m.category === category).length === 0 && (
                   <p className="col-span-2 py-2 text-center text-xs text-slate-500">No hay productos disponibles en esta categoría.</p>
                 )}
-                {menuItems.filter((m) => m.category === category).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => addMenuItemToTable(activeTable.id, item)}
-                    className="min-h-16 rounded-xl border border-slate-200 p-3 text-left text-sm hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-                  >
-                    <div className="font-bold">{item.name}</div>
-                    <div className="text-[11px] text-slate-500">{fmtEur(item.priceCents)}</div>
-                  </button>
-                ))}
+                {menuItems.filter((m) => m.category === category).map((item) => {
+                  const optionalOnly = item.modifierGroups.length > 0 && item.modifierGroups.every((g) => g.min === 0);
+                  return (
+                    <div key={item.id} className="flex min-h-16 overflow-hidden rounded-xl border border-slate-200 dark:border-slate-700">
+                      <button
+                        type="button"
+                        onClick={() => addMenuItemToTable(activeTable.id, item)}
+                        className="min-w-0 flex-1 p-3 text-left text-sm hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        <div className="font-bold">
+                          {item.name}
+                          {item.modifierGroups.some((g) => g.min > 0) && <span className="ml-1 text-indigo-600 dark:text-indigo-300" aria-label="elige opciones">›</span>}
+                        </div>
+                        <div className="text-xs text-slate-500">{fmtEur(item.priceCents)}</div>
+                        <AllergenChips allergens={item.allergens} />
+                      </button>
+                      {optionalOnly && (
+                        <button
+                          type="button"
+                          onClick={() => addMenuItemToTable(activeTable.id, item, undefined, true)}
+                          aria-label={`Opciones de ${item.name}`}
+                          className="w-14 shrink-0 border-l border-slate-200 bg-indigo-50 text-xs font-extrabold text-indigo-800 dark:border-slate-700 dark:bg-indigo-950/50 dark:text-indigo-200"
+                        >
+                          Opciones
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
-              <div className="mt-3 min-h-0 flex-1 space-y-1.5 overflow-y-auto">
-                {activeLines.length === 0 ? (
-                  <p className="py-4 text-center text-xs text-slate-500">Sin comanda. Toca un producto para añadirlo.</p>
-                ) : (
-                  activeLines.map((l) => (
-                    <div key={l.id} className="flex min-h-14 items-center justify-between gap-2 rounded-xl bg-slate-50 px-3 py-2 text-sm dark:bg-slate-800/60">
-                      <div className="min-w-0">
-                        <div className="truncate font-bold">
-                          {l.qty}× {l.name}
-                        </div>
-                        <div className="text-xs text-slate-500">
-                          {l.status === "draft" ? "Sin enviar" : l.status === "ready" ? "Lista" : "En preparación"}
-                          {l.note && <span className="ml-1.5 rounded-md bg-amber-100 px-1.5 py-0.5 text-xs font-bold text-amber-900 dark:bg-amber-950 dark:text-amber-200">{l.note}</span>}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        {l.status === "draft" && (
-                          <>
-                            <button type="button" onClick={() => changeDraftQty(l, -1)} className="flex h-12 w-12 items-center justify-center rounded-xl border border-slate-300 dark:border-slate-600" aria-label={`Quitar una ${l.name}`}>
-                              <Minus className="h-4 w-4" />
-                            </button>
-                            <button type="button" onClick={() => changeDraftQty(l, 1)} className="flex h-12 w-12 items-center justify-center rounded-xl border border-slate-300 dark:border-slate-600" aria-label={`Añadir una ${l.name}`}>
-                              <Plus className="h-4 w-4" />
-                            </button>
-                          </>
-                        )}
-                        <span className="w-16 text-right font-black">{fmtEur(l.priceCents * l.qty)}</span>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
+              <TicketLines
+                tableId={activeTable.id}
+                ticket={activeTicket}
+                isManager={accessRole === "manager"}
+                onChangeQty={changeDraftQty}
+                onToast={showToast}
+              />
 
               <div className="mt-3 space-y-2 border-t border-slate-100 pt-3 dark:border-slate-800">
-                {hasKitchenDisplay && draftCount > 0 && activeSubtotal > 0 && (
+                {hasKitchenDisplay && draftCount > 0 && activeHasLines && (
                   <p className="text-[11px] font-bold text-amber-700 dark:text-amber-300">Envía la comanda antes de cobrar.</p>
                 )}
                 <div className="flex items-center justify-between text-sm font-extrabold">
-                  <span>Subtotal</span>
+                  <span>{activeTicket?.paidCents ? "Queda por cobrar" : "Total"}</span>
                   <span>{fmtEur(activeSubtotal)}</span>
                 </div>
                 <button
                   type="button"
-                  disabled={activeSubtotal <= 0}
+                  disabled={!activeHasLines}
                   onClick={() => setPreBillOpen(true)}
                   className="w-full rounded-xl border border-slate-200 min-h-14 py-3 text-base font-extrabold hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
                 >
@@ -2368,7 +2430,7 @@ export default function App({ production = null } = {}) {
                   )}
                   <button
                     type="button"
-                    disabled={activeSubtotal <= 0 || (hasKitchenDisplay && draftCount > 0)}
+                    disabled={!activeHasLines || (hasKitchenDisplay && draftCount > 0)}
                     onClick={openCheckout}
                     className="flex-1 rounded-xl bg-emerald-600 min-h-14 py-3 text-base font-extrabold text-white hover:bg-emerald-700 disabled:opacity-40"
                   >
@@ -2380,17 +2442,27 @@ export default function App({ production = null } = {}) {
           </div>
         )}
 
+        {pickerItem && activeTable && (
+          <ModifierPicker
+            item={pickerItem}
+            note={pendingNote}
+            onCancel={() => setPickerItem(null)}
+            onConfirm={(modifiers, course) => void addMenuItemToTable(activeTable.id, pickerItem, { modifiers, course })}
+          />
+        )}
+
         {/* MODAL COBRO */}
         {checkoutOpen && activeTable && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4" onClick={() => setCheckoutOpen(false)}>
             <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900" onClick={(e) => e.stopPropagation()}>
               <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
-                <h3 className="text-base font-extrabold">Cobrar Mesa {activeTable.label}</h3>
+                <h3 className="text-base font-extrabold">Cobrar Mesa {activeTable.label} · {fmtEur(checkoutAmount)}</h3>
                 <button type="button" onClick={() => setCheckoutOpen(false)} className="rounded-lg p-1 hover:bg-slate-100 dark:hover:bg-slate-800">
                   <X className="h-5 w-5" />
                 </button>
               </div>
-              <div className="mt-4 space-y-3">
+              <div className="mt-4 max-h-[75vh] space-y-3 overflow-y-auto">
+                {activeTicket && <SplitBill ticket={activeTicket} onChange={setSplitChoice} />}
                 <div className="grid grid-cols-3 gap-2">
                   <button
                     type="button"
@@ -2510,9 +2582,9 @@ export default function App({ production = null } = {}) {
                   type="button"
                   disabled={!isPaymentSettled}
                   onClick={confirmCheckout}
-                  className="w-full rounded-xl bg-emerald-600 py-3 text-sm font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="min-h-14 w-full rounded-xl bg-emerald-600 py-3 text-base font-extrabold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  Cobrar y pasar a limpieza
+                  {splitChoice?.part && checkoutAmount < activeSubtotal ? `Cobrar ${fmtEur(checkoutAmount)}` : "Cobrar y pasar a limpieza"}
                 </button>
               </div>
             </div>
