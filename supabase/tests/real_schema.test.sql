@@ -258,7 +258,111 @@ update public.tables set status = 'cleaning' where id = current_setting('tf.m1')
 set role authenticated;
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000b","email":"b@chiringuito.es"}', false);
 select pg_temp.check((select count(*) = 0 from public.reservations), 'otro local no ve las reservas (ni los teléfonos)');
-select pg_temp.expect_error($$ select public.seat_reservation((select id from public.reservations limit 1), current_setting('tf.m1')::uuid) $$, '%');
+reset role;
+select set_config('tf.res_any', (select id::text from public.reservations where name = 'Familia García'), false);
+set role authenticated;
+select pg_temp.expect_error($$ select public.seat_reservation(current_setting('tf.res_any')::uuid, current_setting('tf.m1')::uuid) $$, '%no encontrada%');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
+
+-- ── Carta QR en las mesas (cliente sin cuenta) ──────────────────────────────
+reset role;
+select set_config('tf.cana', (select id::text from public.menu_items where name = 'Caña' and restaurant_id = current_setting('tf.rid')::uuid), false);
+select set_config('tf.burger_item', (select id::text from public.menu_items where name = 'Hamburguesa'), false);
+set role authenticated;
+select pg_temp.expect_error($$ select * from public.table_menu_links(current_setting('tf.rid')::uuid) $$, '%Solo el gerente%');
+select pg_temp.expect_error($$ select * from public.table_menu_links $$, '%permission denied%');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+select set_config('tf.gtoken', (select token from public.table_menu_links(current_setting('tf.rid')::uuid) where table_id = current_setting('tf.m1')::uuid), false);
+select pg_temp.check(length(current_setting('tf.gtoken')) = 32, 'el gerente obtiene el QR de carta de cada mesa (token aleatorio)');
+
+reset role;
+set role anon;
+select set_config('request.jwt.claims', '', false);
+select pg_temp.check((select m ->> 'tableLabel' = 'M1' and m ->> 'mode' = 'confirm' and jsonb_array_length(m -> 'items') >= 2
+                        from public.guest_menu(current_setting('tf.gtoken')) m), 'el cliente sin cuenta ve la carta de su mesa');
+select pg_temp.check((select not (m::text like '%pin%') from public.guest_menu(current_setting('tf.gtoken')) m), 'la carta del cliente no lleva datos internos');
+select pg_temp.expect_error($$ select public.guest_menu('inventado-0000000000') $$, '%no es válido%');
+select pg_temp.expect_error($$ select * from public.guest_requests $$, '%permission denied%');
+select pg_temp.expect_error($$ select * from public.order_items $$, '%permission denied%');
+select pg_temp.expect_error($$ select public.resolve_guest_request(gen_random_uuid(), 'accept') $$, '%permission denied%');
+select pg_temp.expect_error($$ select public.tf_apply_guest_order(null, null) $$, '%permission denied%');
+-- El precio lo pone el servidor aunque el cliente mande otro.
+select set_config('tf.greq', public.guest_submit_order(current_setting('tf.gtoken'),
+  jsonb_build_array(jsonb_build_object('menuItemId', current_setting('tf.cana'), 'qty', 2, 'unitPriceCents', 1, 'note', ' sin espuma ')),
+  'somos 2', 'op-1') ->> 'requestId', false);
+select pg_temp.check((public.guest_submit_order(current_setting('tf.gtoken'), '[{"menuItemId":"x","qty":1}]', null, 'op-1') ->> 'requestId') = current_setting('tf.greq'),
+  'reintentar el mismo pedido no lo duplica');
+select pg_temp.expect_error($$ select public.guest_submit_order(current_setting('tf.gtoken'), jsonb_build_array(jsonb_build_object('menuItemId', current_setting('tf.cana'), 'qty', 11)), null, 'op-x') $$, '%Cantidad no válida%');
+select pg_temp.expect_error($$ select public.guest_submit_order(current_setting('tf.gtoken'), jsonb_build_array(jsonb_build_object('menuItemId', current_setting('tf.cana'), 'qty', 1.5)), null, 'op-x') $$, '%Cantidad no válida%');
+select pg_temp.expect_error($$ select public.guest_submit_order(current_setting('tf.gtoken'), jsonb_build_array(jsonb_build_object('menuItemId', current_setting('tf.burger_item'), 'qty', 1)), null, 'op-x') $$, '%Elige las opciones%');
+select pg_temp.expect_error($$ select public.guest_submit_order(current_setting('tf.gtoken'), '[{"menuItemId":"no-es-uuid","qty":1}]', null, 'op-x') $$, '%no está disponible%');
+select pg_temp.expect_error($$ select public.guest_submit_order(current_setting('tf.gtoken'), '[]', null, 'op-x') $$, '%vacío%');
+select public.guest_call(current_setting('tf.gtoken'), 'waiter');
+select public.guest_call(current_setting('tf.gtoken'), 'waiter');
+reset role;
+select pg_temp.check((select items -> 0 ->> 'unitPriceCents' = '260' and items -> 0 ->> 'note' = 'sin espuma' and status = 'pending'
+                        from public.guest_requests where id = current_setting('tf.greq')::uuid), 'el pedido queda pendiente con el precio de la carta');
+select pg_temp.check((select count(*) = 1 from public.guest_requests where kind = 'waiter'), 'llamar dos veces al camarero deja un solo aviso');
+select pg_temp.check(not exists (select 1 from public.orders where table_id = current_setting('tf.m1')::uuid and status = 'open'), 'con confirmación, nada llega a la comanda todavía');
+
+-- La sala acepta: pasa a la comanda ya enviado.
+set role authenticated;
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
+select pg_temp.check((select count(*) = 2 from public.guest_requests where status = 'pending'), 'la sala ve el pedido y el aviso');
+select public.resolve_guest_request(current_setting('tf.greq')::uuid, 'accept', current_setting('tf.carlos')::uuid);
+select pg_temp.check((select count(*) = 1 and bool_and(i.qty = 2 and i.unit_price_cents = 260 and i.sent_at is not null and i.fired_at is not null and i.status = 'pending' and i.notes = 'sin espuma')
+                        from public.order_items i join public.orders o on o.id = i.order_id
+                       where o.table_id = current_setting('tf.m1')::uuid and o.status = 'open'), 'al aceptar, la comanda recibe el pedido enviado a barra');
+select pg_temp.check((select o.opened_by_staff_id = current_setting('tf.carlos')::uuid from public.orders o where o.table_id = current_setting('tf.m1')::uuid and o.status = 'open'), 'la mesa queda a nombre de quien aceptó');
+select pg_temp.check((select status = 'occupied' from public.tables where id = current_setting('tf.m1')::uuid), 'y la mesa pasa a ocupada');
+select pg_temp.expect_error($$ select public.resolve_guest_request(current_setting('tf.greq')::uuid, 'reject') $$, '%ya la ha atendido%');
+select pg_temp.expect_error($$ select public.resolve_guest_request((select id from public.guest_requests where kind = 'waiter'), 'accept') $$, '%no válida%');
+select public.resolve_guest_request((select id from public.guest_requests where kind = 'waiter'), 'done');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000b","email":"b@chiringuito.es"}', false);
+select pg_temp.check((select count(*) = 0 from public.guest_requests), 'otro local no ve los pedidos de clientes');
+select pg_temp.expect_error($$ select public.resolve_guest_request(current_setting('tf.greq')::uuid, 'reject') $$, '%no encontrada%');
+select pg_temp.expect_error($$ select * from public.table_menu_links(current_setting('tf.rid')::uuid) $$, '%Solo el gerente%');
+
+-- Directo a cocina: la mesa ya está abierta, así que entra sin confirmar.
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+update public.restaurants set guest_ordering = 'direct' where id = current_setting('tf.rid')::uuid;
+reset role;
+set role anon;
+select set_config('request.jwt.claims', '', false);
+select pg_temp.check((public.guest_submit_order(current_setting('tf.gtoken'),
+  jsonb_build_array(jsonb_build_object('menuItemId', current_setting('tf.cana'), 'qty', 1)), null, 'op-2') ->> 'status') = 'accepted', 'directo: con la mesa abierta va a barra sin confirmar');
+select public.guest_call(current_setting('tf.gtoken'), 'bill');
+reset role;
+select pg_temp.check((select count(*) = 2 from public.order_items i join public.orders o on o.id = i.order_id
+                       where o.table_id = current_setting('tf.m1')::uuid and o.status = 'open'), 'la línea directa está en la comanda');
+select pg_temp.check((select status = 'bill_requested' from public.tables where id = current_setting('tf.m1')::uuid), 'pedir la cuenta marca la mesa');
+update public.restaurants set guest_ordering = 'confirm' where id = current_setting('tf.rid')::uuid;
+set role anon;
+select public.guest_submit_order(current_setting('tf.gtoken'), jsonb_build_array(jsonb_build_object('menuItemId', current_setting('tf.cana'), 'qty', 1)), null, 'op-' || n) from generate_series(3, 5) n;
+select pg_temp.expect_error($$ select public.guest_submit_order(current_setting('tf.gtoken'), jsonb_build_array(jsonb_build_object('menuItemId', current_setting('tf.cana'), 'qty', 1)), null, 'op-6') $$, '%sin confirmar%');
+reset role;
+update public.guest_requests set status = 'rejected' where status = 'pending';
+set role anon;
+select public.guest_call(current_setting('tf.gtoken'), 'waiter');
+select pg_temp.expect_error($$ select public.guest_submit_order(current_setting('tf.gtoken'), jsonb_build_array(jsonb_build_object('menuItemId', current_setting('tf.cana'), 'qty', 1)), null, 'op-7') $$, '%Demasiadas%');
+
+-- Renovar el QR: el papel viejo deja de valer y lo pendiente se descarta. Carta desactivada: nada.
+reset role;
+set role authenticated;
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000a"}', false);
+select set_config('tf.gtoken2', public.renew_table_menu_link(current_setting('tf.m1')::uuid), false);
+select pg_temp.check((select count(*) = 0 from public.guest_requests where status = 'pending'), 'renovar el QR descarta lo pendiente de la mesa');
+update public.restaurants set guest_ordering = 'off' where id = current_setting('tf.rid')::uuid;
+reset role;
+set role anon;
+select pg_temp.expect_error($$ select public.guest_menu(current_setting('tf.gtoken')) $$, '%no es válido%');
+select pg_temp.expect_error($$ select public.guest_menu(current_setting('tf.gtoken2')) $$, '%no está disponible%');
+reset role;
+update public.restaurants set guest_ordering = 'confirm' where id = current_setting('tf.rid')::uuid;
+delete from public.order_items where order_id in (select id from public.orders where table_id = current_setting('tf.m1')::uuid and status = 'open');
+delete from public.orders where table_id = current_setting('tf.m1')::uuid and status = 'open';
+update public.tables set status = 'cleaning' where id = current_setting('tf.m1')::uuid;
+set role authenticated;
 select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
 
 -- Fichajes

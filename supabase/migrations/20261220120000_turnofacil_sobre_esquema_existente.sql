@@ -95,7 +95,8 @@ declare
     'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat',
     'clock_staff_by_pin', 'correct_work_session', 'request_shift_swap', 'resolve_shift_swap', 'tf_shifts_guard',
     'tf_order_items_price', 'tf_orders_guard', 'tf_manager_ok', 'adjust_order_line', 'set_order_discount',
-    'seat_reservation'];
+    'seat_reservation', 'tf_price_line', 'tf_apply_guest_order', 'tf_guest_table', 'tf_guest_rate_check', 'table_menu_links', 'renew_table_menu_link',
+    'resolve_guest_request', 'guest_menu', 'guest_submit_order', 'guest_call', 'guest_request_status'];
 begin
   -- 1) Columnas
   foreach v in array required_cols loop
@@ -185,6 +186,8 @@ alter table public.restaurants
   add column if not exists alert_minutes integer not null default 12 check (alert_minutes between 1 and 240),
   add column if not exists has_kitchen_display boolean not null default true,
   add column if not exists tip_split_mode text not null default 'hours' check (tip_split_mode in ('hours', 'weight', 'equal')),
+  -- Carta QR en las mesas: off | menu (solo ver) | confirm (sala confirma) | direct (a cocina si la mesa está abierta).
+  add column if not exists guest_ordering text not null default 'confirm' check (guest_ordering in ('off', 'menu', 'confirm', 'direct')),
   add column if not exists owner_email text check (owner_email is null or owner_email ~ '^[^@\s]+@[^@\s]+\.[^@\s]+$');
 
 -- Plano: estilo visual y archivo (las mesas con historial de comandas no se borran, se archivan).
@@ -313,6 +316,33 @@ create table public.reservations (
   seated_at timestamptz
 );
 create index reservations_day_idx on public.reservations (restaurant_id, starts_at);
+
+-- Carta QR: un token por mesa (lo que va impreso en la mesa). Solo por RPC.
+create table public.table_menu_links (
+  table_id uuid primary key references public.tables (id) on delete cascade,
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  token text not null unique check (length(token) >= 16),
+  created_at timestamptz not null default now()
+);
+
+-- Pedidos y avisos que hace el cliente desde el QR de su mesa. Los escribe solo el servidor (RPC).
+create table public.guest_requests (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  table_id uuid not null references public.tables (id) on delete cascade,
+  kind text not null check (kind in ('order', 'waiter', 'bill')),
+  -- [{menuItemId, name, qty, unitPriceCents, modifiers, note}] con precios calculados en servidor.
+  items jsonb not null default '[]' check (jsonb_typeof(items) = 'array'),
+  note text check (note is null or length(note) <= 140),
+  status text not null default 'pending' check (status in ('pending', 'accepted', 'rejected', 'done')),
+  client_op_id text check (client_op_id is null or length(client_op_id) <= 64),
+  created_at timestamptz not null default now(),
+  resolved_at timestamptz,
+  resolved_by uuid
+);
+create index guest_requests_table_idx on public.guest_requests (table_id, created_at desc);
+create index guest_requests_pending_idx on public.guest_requests (restaurant_id) where status = 'pending';
+create unique index guest_requests_op_idx on public.guest_requests (table_id, client_op_id) where client_op_id is not null;
 
 create table public.tip_allocations (
   restaurant_id uuid not null references public.restaurants (id) on delete cascade,
@@ -500,11 +530,12 @@ $$;
 create trigger tf_order_items_guard before update or delete on public.order_items
   for each row execute function public.tf_order_items_guard();
 
--- El precio de una línea lo pone el servidor a partir de la carta (no se fía del cliente):
--- nombre, precio + extras, estación y alérgenos. Las opciones se validan (mín./máx. por grupo).
-create function public.tf_order_items_price()
-returns trigger
+-- Precio de una línea a partir de la carta (no se fía del cliente): nombre, precio + extras, estación,
+-- alérgenos y tiempo. Valida las opciones (mín./máx. por grupo). La usan el trigger y los pedidos de clientes.
+create function public.tf_price_line(p_restaurant_id uuid, p_menu_item_id uuid, p_picks jsonb, p_require_active boolean)
+returns jsonb
 language plpgsql
+stable
 set search_path = ''
 as $$
 declare
@@ -514,35 +545,15 @@ declare
   v_mods jsonb := '[]';
   v_extra integer := 0;
   v_n integer;
-  v_picks jsonb := coalesce(new.modifiers, '[]');
+  v_picks jsonb := coalesce(p_picks, '[]');
 begin
-  if auth.uid() is null or current_setting('tf.trusted', true) = 'on' then
-    return new;
-  end if;
-  if tg_op = 'INSERT' then
-    new.comp_reason := null; new.void_reason := null; new.voided_at := null;
-    new.adjusted_by_staff_id := null; new.paid_qty := 0;
-  elsif new.menu_item_id is not distinct from old.menu_item_id and new.modifiers is not distinct from old.modifiers then
-    -- Solo cambia cantidad/estado: se conserva lo copiado de la carta.
-    new.title := old.title; new.unit_price_cents := old.unit_price_cents;
-    new.station := old.station; new.allergens := old.allergens;
-    return new;
-  end if;
-
-  if new.menu_item_id is null then
-    if public.tf_is_manager(new.restaurant_id) then
-      return new;
-    end if;
-    raise exception 'Producto no válido' using errcode = '22023';
-  end if;
-  select * into v_item from public.menu_items m where m.id = new.menu_item_id and m.restaurant_id = new.restaurant_id;
-  if v_item.id is null or (tg_op = 'INSERT' and not v_item.active) then
+  select * into v_item from public.menu_items m where m.id = p_menu_item_id and m.restaurant_id = p_restaurant_id;
+  if v_item.id is null or (p_require_active and not v_item.active) then
     raise exception 'Producto no disponible' using errcode = 'P0002';
   end if;
   if jsonb_typeof(v_picks) <> 'array' then
     raise exception 'Opciones no válidas' using errcode = '22023';
   end if;
-
   for v_group in select g from jsonb_array_elements(v_item.modifier_groups) g loop
     v_n := 0;
     for v_opt in select o from jsonb_array_elements(coalesce(v_group -> 'options', '[]')) o loop
@@ -562,12 +573,46 @@ begin
   if jsonb_array_length(v_mods) <> jsonb_array_length(v_picks) then
     raise exception 'Opción no válida para «%»', v_item.name using errcode = '22023';
   end if;
+  return jsonb_build_object('title', v_item.name, 'unitPriceCents', v_item.price_cents + v_extra, 'station', v_item.station,
+                            'allergens', to_jsonb(v_item.allergens), 'modifiers', v_mods, 'course', v_item.course);
+end;
+$$;
 
-  new.title := v_item.name;
-  new.unit_price_cents := v_item.price_cents + v_extra;
-  new.station := v_item.station;
-  new.allergens := v_item.allergens;
-  new.modifiers := v_mods;
+create function public.tf_order_items_price()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v jsonb;
+begin
+  -- Sin usuario solo se calcula para pedidos de clientes (tf.guest); con tf.trusted, lo hace ya la RPC.
+  if (auth.uid() is null and current_setting('tf.guest', true) is distinct from 'on')
+     or current_setting('tf.trusted', true) = 'on' then
+    return new;
+  end if;
+  if tg_op = 'INSERT' then
+    new.comp_reason := null; new.void_reason := null; new.voided_at := null;
+    new.adjusted_by_staff_id := null; new.paid_qty := 0;
+  elsif new.menu_item_id is not distinct from old.menu_item_id and new.modifiers is not distinct from old.modifiers then
+    -- Solo cambia cantidad/estado: se conserva lo copiado de la carta.
+    new.title := old.title; new.unit_price_cents := old.unit_price_cents;
+    new.station := old.station; new.allergens := old.allergens;
+    return new;
+  end if;
+
+  if new.menu_item_id is null then
+    if public.tf_is_manager(new.restaurant_id) then
+      return new;
+    end if;
+    raise exception 'Producto no válido' using errcode = '22023';
+  end if;
+  v := public.tf_price_line(new.restaurant_id, new.menu_item_id, new.modifiers, tg_op = 'INSERT');
+  new.title := v ->> 'title';
+  new.unit_price_cents := (v ->> 'unitPriceCents')::integer;
+  new.station := v ->> 'station';
+  new.allergens := array(select jsonb_array_elements_text(v -> 'allergens'));
+  new.modifiers := v -> 'modifiers';
   return new;
 end;
 $$;
@@ -635,6 +680,10 @@ create policy tf_zones_write on public.zones for all to authenticated
   using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
 create policy tf_menu_items_select on public.menu_items for select to authenticated using (public.tf_is_member(restaurant_id));
 alter table public.reservations enable row level security;
+alter table public.table_menu_links enable row level security;
+alter table public.guest_requests enable row level security;
+-- La sala ve las peticiones de los clientes; nadie las escribe directamente (RPC).
+create policy tf_guest_requests_select on public.guest_requests for select to authenticated using (public.tf_is_member(restaurant_id));
 -- Sala y gerencia llevan las reservas (cocina también las ve para prever).
 create policy tf_reservations_select on public.reservations for select to authenticated using (public.tf_is_member(restaurant_id));
 create policy tf_reservations_write on public.reservations for insert to authenticated
@@ -702,8 +751,9 @@ revoke all on public.menu_items, public.tip_allocations, public.time_entry_break
   public.email_outbox, public.activation_codes, public.activation_attempts from anon, authenticated;
 revoke all on public.pin_auth_attempts, public.email_outbox, public.activation_codes, public.activation_attempts from authenticated;
 
-grant select (id, name, slug, alert_minutes, has_kitchen_display, tip_split_mode, created_at) on public.restaurants to authenticated;
-grant update (name, alert_minutes, has_kitchen_display, tip_split_mode) on public.restaurants to authenticated;
+grant select (id, name, slug, alert_minutes, has_kitchen_display, tip_split_mode, guest_ordering, created_at) on public.restaurants to authenticated;
+grant update (name, alert_minutes, has_kitchen_display, tip_split_mode, guest_ordering) on public.restaurants to authenticated;
+grant select on public.guest_requests to authenticated;
 grant select (id, restaurant_id, user_id, role, created_at) on public.restaurant_members to authenticated;
 grant select, insert, update, delete on public.zones to authenticated;
 grant select, insert, update, delete on public.menu_items to authenticated;
@@ -1238,7 +1288,7 @@ declare
   v_table public.tables;
 begin
   select * into v_res from public.reservations r where r.id = p_reservation_id for update;
-  if v_res.id is null or public.tf_role(v_res.restaurant_id) not in ('owner', 'manager', 'waiter') then
+  if v_res.id is null or coalesce(public.tf_role(v_res.restaurant_id), '') not in ('owner', 'manager', 'waiter') then
     raise exception 'Reserva no encontrada' using errcode = 'P0002';
   end if;
   if v_res.status not in ('booked', 'waiting') then
@@ -1260,6 +1310,313 @@ begin
    where id = p_reservation_id
   returning * into v_res;
   return v_res;
+end;
+$$;
+
+-- ─── Carta QR en las mesas ───────────────────────────────────────────────────
+-- El cliente (sin cuenta: rol anon) solo llega a estas RPC con el token del QR de su mesa. Ve la carta
+-- disponible y, según restaurants.guest_ordering, pide, llama al camarero o pide la cuenta. Los precios
+-- los calcula el servidor; hay límites por mesa contra pedidos de broma.
+
+-- Mesa del token (bloqueada para serializar las peticiones de esa mesa) o error si el QR no vale.
+create function public.tf_guest_table(p_token text)
+returns public.tables
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_table public.tables;
+begin
+  select t.* into v_table
+    from public.table_menu_links l
+    join public.tables t on t.id = l.table_id and t.restaurant_id = l.restaurant_id
+   where l.token = p_token and t.archived_at is null and t.shape in ('square', 'rect', 'circle', 'bar')
+   for update of t;
+  if v_table.id is null then
+    raise exception 'Este QR ya no es válido. Pide la carta al camarero.' using errcode = 'P0002';
+  end if;
+  if (select r.guest_ordering from public.restaurants r where r.id = v_table.restaurant_id) = 'off' then
+    raise exception 'La carta digital no está disponible en este local.' using errcode = '42501';
+  end if;
+  return v_table;
+end;
+$$;
+
+-- Pasa un pedido de cliente a la comanda de la mesa, ya enviado: primeros (o sin tiempo) salen ya,
+-- segundos y postres esperan a «Marchar»; sin pantalla en cocina, todo sale y queda listo.
+create function public.tf_apply_guest_order(p_request public.guest_requests, p_staff_id uuid)
+returns void
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_order_id uuid;
+  v_kds boolean;
+  v_item jsonb;
+  v_course smallint;
+begin
+  select r.has_kitchen_display into v_kds from public.restaurants r where r.id = p_request.restaurant_id;
+  select o.id into v_order_id from public.orders o where o.table_id = p_request.table_id and o.status = 'open';
+  if v_order_id is null then
+    insert into public.orders (restaurant_id, table_id, opened_by_staff_id)
+    values (p_request.restaurant_id, p_request.table_id, p_staff_id) returning id into v_order_id;
+  end if;
+  update public.tables set status = 'occupied' where id = p_request.table_id and status in ('free', 'cleaning');
+  -- El trigger de precio vuelve a calcular cada línea desde la carta de ahora (también sin usuario).
+  perform set_config('tf.guest', 'on', true);
+  for v_item in select i from jsonb_array_elements(p_request.items) i loop
+    select m.course into v_course from public.menu_items m where m.id = (v_item ->> 'menuItemId')::uuid;
+    insert into public.order_items (restaurant_id, order_id, menu_item_id, title, unit_price_cents, qty, station, notes,
+                                    modifiers, course, status, sent_at, fired_at, ready_at)
+    values (p_request.restaurant_id, v_order_id, (v_item ->> 'menuItemId')::uuid, v_item ->> 'name',
+            (v_item ->> 'unitPriceCents')::integer, (v_item ->> 'qty')::integer, 'bar', coalesce(v_item ->> 'note', ''),
+            coalesce(v_item -> 'modifiers', '[]'), v_course,
+            case when v_kds then 'pending' else 'ready' end, now(),
+            case when not v_kds or v_course is null or v_course = 1 then now() end,
+            case when v_kds then null else now() end);
+  end loop;
+  perform set_config('tf.guest', 'off', true);
+end;
+$$;
+
+create function public.guest_menu(p_token text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_table public.tables;
+begin
+  v_table := public.tf_guest_table(p_token);
+  return jsonb_build_object(
+    'restaurantName', (select r.name from public.restaurants r where r.id = v_table.restaurant_id),
+    'tableLabel', v_table.label,
+    'mode', (select r.guest_ordering from public.restaurants r where r.id = v_table.restaurant_id),
+    'items', coalesce((select jsonb_agg(jsonb_build_object(
+        'id', m.id, 'name', m.name, 'category', m.category, 'priceCents', m.price_cents, 'station', m.station,
+        'active', true, 'sortOrder', m.sort_order, 'allergens', to_jsonb(m.allergens),
+        'modifierGroups', m.modifier_groups, 'course', m.course) order by m.category, m.sort_order, m.name)
+      from public.menu_items m where m.restaurant_id = v_table.restaurant_id and m.active), '[]'));
+end;
+$$;
+
+-- Límites por mesa: 8 peticiones cada 10 min y 3 pedidos sin confirmar a la vez.
+create function public.tf_guest_rate_check(p_table_id uuid, p_kind text)
+returns void
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if (select count(*) from public.guest_requests g where g.table_id = p_table_id and g.created_at > now() - interval '10 minutes') >= 8 then
+    raise exception 'Demasiadas peticiones seguidas desde esta mesa. Avisa al camarero.' using errcode = 'P0001';
+  end if;
+  if p_kind = 'order' and (select count(*) from public.guest_requests g
+                            where g.table_id = p_table_id and g.kind = 'order' and g.status = 'pending') >= 3 then
+    raise exception 'Hay pedidos sin confirmar en esta mesa: espera a que el camarero los vea.' using errcode = 'P0001';
+  end if;
+end;
+$$;
+
+-- p_items: [{menuItemId, qty, modifiers: [{groupId, optionId}], note}]. Devuelve {requestId, status}.
+create function public.guest_submit_order(p_token text, p_items jsonb, p_note text, p_client_op_id text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_table public.tables;
+  v_mode text;
+  v_req public.guest_requests;
+  v_in jsonb;
+  v_line jsonb;
+  v_items jsonb := '[]';
+  v_units integer := 0;
+  v_qty integer;
+  v_note text;
+begin
+  v_table := public.tf_guest_table(p_token);
+  if p_client_op_id is not null then
+    select * into v_req from public.guest_requests g where g.table_id = v_table.id and g.client_op_id = p_client_op_id;
+    if v_req.id is not null then
+      return jsonb_build_object('requestId', v_req.id, 'status', case when v_req.status = 'accepted' then 'accepted' else 'pending' end);
+    end if;
+  end if;
+  select r.guest_ordering into v_mode from public.restaurants r where r.id = v_table.restaurant_id;
+  if v_mode not in ('confirm', 'direct') then
+    raise exception 'En este local se pide al camarero.' using errcode = '42501';
+  end if;
+  if jsonb_typeof(p_items) is distinct from 'array' or jsonb_array_length(p_items) = 0 then
+    raise exception 'El pedido está vacío' using errcode = '22023';
+  end if;
+  if jsonb_array_length(p_items) > 20 then
+    raise exception 'Como mucho 20 productos distintos por pedido' using errcode = '22023';
+  end if;
+  if length(coalesce(p_note, '')) > 140 then
+    raise exception 'La nota es demasiado larga (máx. 140)' using errcode = '22023';
+  end if;
+  for v_in in select i from jsonb_array_elements(p_items) i loop
+    v_qty := case when jsonb_typeof(v_in -> 'qty') = 'number' then (v_in ->> 'qty')::numeric::integer end;
+    if v_qty is null or v_qty < 1 or v_qty > 10 or (v_in ->> 'qty')::numeric <> v_qty then
+      raise exception 'Cantidad no válida (máx. 10 de cada)' using errcode = '22023';
+    end if;
+    v_note := nullif(btrim(coalesce(v_in ->> 'note', '')), '');
+    if length(coalesce(v_note, '')) > 140 then
+      raise exception 'Nota demasiado larga' using errcode = '22023';
+    end if;
+    begin
+      v_line := public.tf_price_line(v_table.restaurant_id, (v_in ->> 'menuItemId')::uuid,
+                                     coalesce(v_in -> 'modifiers', '[]'), true);
+    exception when invalid_text_representation then
+      raise exception 'Algún producto ya no está disponible' using errcode = 'P0002';
+    end;
+    v_units := v_units + v_qty;
+    v_items := v_items || jsonb_build_array(jsonb_build_object(
+      'menuItemId', v_in ->> 'menuItemId', 'name', v_line ->> 'title', 'qty', v_qty,
+      'unitPriceCents', (v_line ->> 'unitPriceCents')::integer, 'modifiers', v_line -> 'modifiers', 'note', v_note));
+  end loop;
+  if v_units > 30 then
+    raise exception 'Como mucho 30 unidades por pedido: pide el resto al camarero' using errcode = '22023';
+  end if;
+  perform public.tf_guest_rate_check(v_table.id, 'order');
+
+  insert into public.guest_requests (restaurant_id, table_id, kind, items, note, client_op_id)
+  values (v_table.restaurant_id, v_table.id, 'order', v_items, nullif(btrim(coalesce(p_note, '')), ''), p_client_op_id)
+  returning * into v_req;
+  -- Directo a cocina solo si un camarero ya abrió la mesa; si no, lo confirma sala.
+  if v_mode = 'direct' and exists (select 1 from public.orders o where o.table_id = v_table.id and o.status = 'open') then
+    perform public.tf_apply_guest_order(v_req, null);
+    update public.guest_requests set status = 'accepted', resolved_at = now() where id = v_req.id returning * into v_req;
+  end if;
+  return jsonb_build_object('requestId', v_req.id, 'status', case when v_req.status = 'accepted' then 'accepted' else 'pending' end);
+end;
+$$;
+
+create function public.guest_call(p_token text, p_kind text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_table public.tables;
+begin
+  if p_kind not in ('waiter', 'bill') then
+    raise exception 'Petición no válida' using errcode = '22023';
+  end if;
+  v_table := public.tf_guest_table(p_token);
+  if exists (select 1 from public.guest_requests g where g.table_id = v_table.id and g.kind = p_kind and g.status = 'pending') then
+    return;
+  end if;
+  perform public.tf_guest_rate_check(v_table.id, p_kind);
+  insert into public.guest_requests (restaurant_id, table_id, kind) values (v_table.restaurant_id, v_table.id, p_kind);
+  if p_kind = 'bill' then
+    update public.tables set status = 'bill_requested' where id = v_table.id and status = 'occupied';
+  end if;
+end;
+$$;
+
+create function public.guest_request_status(p_token text, p_ids uuid[])
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_table public.tables;
+begin
+  if cardinality(p_ids) > 20 then
+    raise exception 'Demasiadas consultas' using errcode = '22023';
+  end if;
+  v_table := public.tf_guest_table(p_token);
+  return coalesce((select jsonb_agg(jsonb_build_object('id', g.id, 'status', g.status))
+                     from public.guest_requests g where g.table_id = v_table.id and g.id = any (p_ids)), '[]');
+end;
+$$;
+
+-- Sala atiende: accept (pasa a la comanda y se envía), reject, done (avisos de camarero/cuenta).
+create function public.resolve_guest_request(p_request_id uuid, p_action text, p_staff_id uuid default null)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_req public.guest_requests;
+begin
+  select * into v_req from public.guest_requests g where g.id = p_request_id for update;
+  if v_req.id is null or coalesce(public.tf_role(v_req.restaurant_id), '') not in ('owner', 'manager', 'waiter') then
+    raise exception 'Petición no encontrada' using errcode = 'P0002';
+  end if;
+  if v_req.status <> 'pending' then
+    raise exception 'Otro compañero ya la ha atendido' using errcode = 'P0001';
+  end if;
+  if p_action not in ('accept', 'reject', 'done')
+     or (p_action = 'accept' and v_req.kind <> 'order') or (p_action = 'done' and v_req.kind = 'order') then
+    raise exception 'Acción no válida' using errcode = '22023';
+  end if;
+  if p_staff_id is not null and not exists (select 1 from public.staff_members s
+                                             where s.id = p_staff_id and s.restaurant_id = v_req.restaurant_id) then
+    raise exception 'Empleado no válido' using errcode = '22023';
+  end if;
+  perform 1 from public.tables t where t.id = v_req.table_id for update;
+  if p_action = 'accept' then
+    perform public.tf_apply_guest_order(v_req, p_staff_id);
+  end if;
+  update public.guest_requests
+     set status = case p_action when 'accept' then 'accepted' when 'reject' then 'rejected' else 'done' end,
+         resolved_at = now(), resolved_by = auth.uid()
+   where id = v_req.id;
+end;
+$$;
+
+-- QR de carta de cada mesa del local (crea los que falten). Solo gerente.
+create function public.table_menu_links(p_restaurant_id uuid)
+returns table (table_id uuid, token text)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if not public.tf_is_manager(p_restaurant_id) then
+    raise exception 'Solo el gerente' using errcode = '42501';
+  end if;
+  insert into public.table_menu_links (table_id, restaurant_id, token)
+  select t.id, t.restaurant_id, encode(extensions.gen_random_bytes(16), 'hex')
+    from public.tables t
+   where t.restaurant_id = p_restaurant_id and t.archived_at is null and t.shape in ('square', 'rect', 'circle', 'bar')
+     and not exists (select 1 from public.table_menu_links l where l.table_id = t.id)
+  on conflict do nothing;
+  return query select l.table_id, l.token from public.table_menu_links l
+    join public.tables t on t.id = l.table_id
+   where l.restaurant_id = p_restaurant_id and t.archived_at is null;
+end;
+$$;
+
+-- QR nuevo para una mesa: el anterior deja de valer y se descarta lo pendiente de esa mesa.
+create function public.renew_table_menu_link(p_table_id uuid)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_table public.tables;
+  v_token text := encode(extensions.gen_random_bytes(16), 'hex');
+begin
+  select * into v_table from public.tables t where t.id = p_table_id;
+  if v_table.id is null or not public.tf_is_manager(v_table.restaurant_id) then
+    raise exception 'Mesa no encontrada' using errcode = 'P0002';
+  end if;
+  if v_table.shape not in ('square', 'rect', 'circle', 'bar') then
+    raise exception 'Solo las mesas y barras tienen QR de carta' using errcode = '22023';
+  end if;
+  insert into public.table_menu_links (table_id, restaurant_id, token) values (p_table_id, v_table.restaurant_id, v_token)
+  on conflict (table_id) do update set token = excluded.token, created_at = now();
+  update public.guest_requests set status = 'rejected', resolved_at = now(), resolved_by = auth.uid()
+   where table_id = p_table_id and status = 'pending';
+  return v_token;
 end;
 $$;
 
@@ -2034,21 +2391,27 @@ declare
   f record;
   internal text[] := array['issue_activation_code', 'tf_revoke_devices_of_links', 'tf_bind_device', 'tf_device_json',
                            'tf_manager_request_json', 'tf_tables_guard', 'tf_order_items_guard', 'tf_slugify',
-                           'tf_shifts_guard', 'tf_order_items_price', 'tf_orders_guard', 'tf_manager_ok'];
+                           'tf_shifts_guard', 'tf_order_items_price', 'tf_orders_guard', 'tf_manager_ok',
+                           'tf_apply_guest_order', 'tf_guest_table', 'tf_guest_rate_check'];
+  -- Lo único que puede llamar un cliente sin cuenta (anon), siempre con el token del QR de su mesa.
+  guest text[] := array['guest_menu', 'guest_submit_order', 'guest_call', 'guest_request_status'];
   client text[] := array['tf_role', 'tf_is_member', 'tf_is_manager', 'tf_my_restaurants',
     'activate_restaurant', 'issue_activation_code', 'verify_staff_pin', 'lock_device_session', 'set_staff_pin', 'clock_staff',
     'current_shift', 'checkout_table', 'close_shift', 'delete_floor_elements', 'create_temporary_link',
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
     'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat',
     'clock_staff_by_pin', 'correct_work_session', 'request_shift_swap', 'resolve_shift_swap',
-    'adjust_order_line', 'set_order_discount', 'seat_reservation'];
+    'adjust_order_line', 'set_order_discount', 'seat_reservation', 'resolve_guest_request', 'table_menu_links',
+    'renew_table_menu_link', 'tf_price_line'];
 begin
   for f in select p.oid::regprocedure as sig, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-            where n.nspname = 'public' and p.proname = any (internal || client) loop
+            where n.nspname = 'public' and p.proname = any (internal || client || guest) loop
     execute format('revoke execute on function %s from public, anon', f.sig);
     if f.proname = 'issue_activation_code' then
       execute format('revoke execute on function %s from authenticated', f.sig);
       execute format('grant execute on function %s to service_role', f.sig);
+    elsif f.proname = any (guest) then
+      execute format('grant execute on function %s to anon, authenticated', f.sig);
     elsif f.proname = any (client) then
       execute format('grant execute on function %s to authenticated', f.sig);
     else
@@ -2071,7 +2434,7 @@ begin
   end if;
   foreach t in array array['restaurants', 'tables', 'table_groups', 'orders', 'order_items', 'payments',
                            'cash_shifts', 'staff_members', 'time_entries', 'time_entry_breaks', 'bound_devices',
-                           'menu_items', 'manager_bind_requests', 'zones', 'shifts', 'reservations'] loop
+                           'menu_items', 'manager_bind_requests', 'zones', 'shifts', 'reservations', 'guest_requests'] loop
     if not exists (select 1 from pg_publication_tables
                     where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = t) then
       execute format('alter publication supabase_realtime add table public.%I', t);

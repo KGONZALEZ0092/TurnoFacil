@@ -14,9 +14,12 @@ export function ModifierPicker({
   note,
   onCancel,
   onConfirm,
+  showCourse = true,
 }: {
   item: MenuItem;
   note: string | null;
+  /** El cliente (carta QR) no elige tiempos: sale con el del producto. */
+  showCourse?: boolean;
   onCancel: () => void;
   onConfirm: (picks: ModifierPick[], course: Course | null) => void;
 }) {
@@ -96,7 +99,7 @@ export function ModifierPicker({
             );
           })}
 
-          <fieldset>
+          {showCourse && <fieldset>
             <legend className="mb-1.5 text-sm font-extrabold">¿Cuándo sale?</legend>
             <div className="grid grid-cols-4 gap-1.5">
               {[{ id: null, short: "Ya" }, ...COURSES].map((c) => (
@@ -111,7 +114,7 @@ export function ModifierPicker({
                 </button>
               ))}
             </div>
-          </fieldset>
+          </fieldset>}
         </div>
 
         {!resolved.ok && picks.length > 0 && <p className="mt-2 text-sm font-bold text-amber-700 dark:text-amber-300">{resolved.error}</p>}

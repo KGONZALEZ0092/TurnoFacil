@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Minus, Plus } from "lucide-react";
+import { Minus, Plus, QrCode } from "lucide-react";
+import { GUEST_MODES, type GuestOrderingMode } from "../../domain/guest";
 import type { Restaurant, TipSplitMode } from "../../domain";
 import { repoErrorMessage, useRepoQuery, useRepository } from "../../repositories/react";
 import { bigBtn, card, tabBtn } from "../team/ui";
@@ -15,11 +16,18 @@ interface Draft {
   alertMinutes: number;
   hasKitchenDisplay: boolean;
   tipSplitMode: TipSplitMode;
+  guestOrdering: GuestOrderingMode;
 }
-const draftOf = (r: Restaurant): Draft => ({ name: r.name, alertMinutes: r.alertMinutes, hasKitchenDisplay: r.hasKitchenDisplay, tipSplitMode: r.tipSplitMode });
+const draftOf = (r: Restaurant): Draft => ({
+  name: r.name,
+  alertMinutes: r.alertMinutes,
+  hasKitchenDisplay: r.hasKitchenDisplay,
+  tipSplitMode: r.tipSplitMode,
+  guestOrdering: r.guestOrdering,
+});
 
 /** Ajustes del local (solo gerente): nombre, aviso de demora en cocina, pantalla de cocina y reparto de propinas. */
-export function SettingsPanel({ onToast }: { onToast: (msg: string) => void }) {
+export function SettingsPanel({ onToast, onTableQr }: { onToast: (msg: string) => void; onTableQr?: () => void }) {
   const repo = useRepository();
   const { data: restaurant } = useRepoQuery(["restaurant"], (r) => r.getRestaurant(), null as Restaurant | null);
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -106,6 +114,32 @@ export function SettingsPanel({ onToast }: { onToast: (msg: string) => void }) {
           ))}
         </div>
         <p className="text-sm text-slate-500">{TIP_MODES.find((m) => m.id === draft.tipSplitMode)?.hint}. Se puede cambiar al cerrar cada turno.</p>
+      </section>
+
+      <section className={`${card} space-y-3`} aria-labelledby="guest-mode-title">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 id="guest-mode-title" className="text-base font-extrabold">Carta QR en las mesas</h3>
+          {onTableQr && (
+            <button type="button" className={bigBtn()} onClick={onTableQr}>
+              <QrCode className="h-4 w-4" aria-hidden="true" /> QR de mesas
+            </button>
+          )}
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          {GUEST_MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              aria-pressed={draft.guestOrdering === m.id}
+              onClick={() => setDraft({ ...draft, guestOrdering: m.id })}
+              className={`min-h-14 rounded-2xl border-2 px-3 py-2 text-left ${draft.guestOrdering === m.id ? "border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40" : "border-slate-200 dark:border-slate-700"}`}
+            >
+              <span className="block text-base font-extrabold">{m.label}</span>
+              <span className="block text-sm text-slate-600 dark:text-slate-300">{m.hint}</span>
+            </button>
+          ))}
+        </div>
+        <p className="text-sm text-slate-500">Cada mesa tiene su QR: el cliente ve la carta con precios y alérgenos sin instalar nada. El pago sigue siendo con el camarero.</p>
       </section>
 
       <div className="sticky bottom-3 flex gap-2">

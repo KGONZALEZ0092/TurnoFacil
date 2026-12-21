@@ -1,3 +1,4 @@
+import type { GuestRequest } from "../../domain/guest";
 import { makeLine, makeTicket } from "../../domain/order";
 import type { Reservation } from "../../domain/reservations";
 import { addDays, buildRotaShift, slotTimes, toLocalDate, weekStart, type RotaShift, type ShiftSlot } from "../../domain/rota";
@@ -38,6 +39,9 @@ export interface DemoState {
   /** Cuadrante (turnos planificados). */
   rota: RotaShift[];
   reservations: Reservation[];
+  /** QR de la carta por mesa (token) y peticiones de clientes desde ese QR. */
+  tableMenuLinks: { tableId: Id; token: string }[];
+  guestRequests: GuestRequest[];
   devices: BoundDevice[];
   deviceLinks: (DeviceLink & { token: string })[];
   /** Email del dueño: recibe los códigos para vincular dispositivos de gerente. */
@@ -203,6 +207,7 @@ export function createDemoState(now: number = Date.now()): DemoState {
       alertMinutes: 12,
       hasKitchenDisplay: true,
       tipSplitMode: "hours",
+      guestOrdering: "confirm",
     },
     zones: [
       { id: "salon", name: "Salón Interior", sortOrder: 0 },
@@ -298,6 +303,23 @@ export function createDemoState(now: number = Date.now()): DemoState {
     pins: { s1: "1234", s2: "2345", s3: "3456", s4: "4567" },
     rota,
     reservations: demoReservations(now),
+    // En la demo los QR de mesa son fáciles de leer (…/carta?t=mesa-m3); en producción son aleatorios.
+    tableMenuLinks: ["m1", "m2", "m3", "m4", "m5", "b1", "t1", "t2", "bt1"].map((id) => ({ tableId: id, token: `mesa-${id}` })),
+    guestRequests: [
+      {
+        id: "gr-demo-1",
+        tableId: "m3",
+        kind: "order",
+        items: [
+          { menuItemId: "d1", name: "Caña Estrella", qty: 2, unitPriceCents: 260, modifiers: [], note: null },
+          { menuItemId: "f2", name: "Croquetas (6u)", qty: 1, unitPriceCents: 900, modifiers: [], note: "sin prisa" },
+        ],
+        note: null,
+        status: "pending",
+        createdAt: minutesAgo(2, now),
+        resolvedAt: null,
+      },
+    ],
     timeEntries: [
       ...history,
       { id: "te1", staffId: "s1", action: "in", at: minutesAgo(390, now), correctionReason: null },
@@ -349,7 +371,7 @@ export function createNewRestaurantState(input: {
     id, label, role, kind: "printed" as const, token: input.tokens[role], expiresAt: null, revokedAt: null, usedAt: null, createdAt: at,
   });
   return {
-    restaurant: { id: input.restaurantId, name: input.name, alertMinutes: 12, hasKitchenDisplay: true, tipSplitMode: "hours" },
+    restaurant: { id: input.restaurantId, name: input.name, alertMinutes: 12, hasKitchenDisplay: true, tipSplitMode: "hours", guestOrdering: "confirm" },
     zones: [
       { id: "salon", name: "Salón Interior", sortOrder: 0 },
       { id: "terraza", name: "Terraza", sortOrder: 1 },
@@ -381,6 +403,8 @@ export function createNewRestaurantState(input: {
     timeEntries: [],
     rota: [],
     reservations: [],
+    tableMenuLinks: [],
+    guestRequests: [],
     devices: [],
     deviceLinks: [
       printed("qr_sala", "waiter", "QR Sala"),

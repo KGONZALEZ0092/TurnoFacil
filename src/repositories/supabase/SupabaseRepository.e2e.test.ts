@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import type { FloorElement } from "../../domain/types";
 import { RepositoryError } from "../Repository";
 import { SupabaseRepository } from "./SupabaseRepository";
+import { SupabaseGuestMenu } from "./SupabaseGuestMenu";
 
 const URL_ = process.env.TF_E2E_REST_URL;
 const SECRET = process.env.TF_E2E_JWT_SECRET;
@@ -158,6 +159,36 @@ describe.skipIf(!URL_ || !SECRET)("SupabaseRepository contra el esquema real (Po
     expect((await phone.setReservationStatus(booking.id, "cancelled")).status).toBe("cancelled");
     // Deja M2 como estaba.
     await owner.setTableStatus(m2.id, "free");
+
+    // Carta QR: el cliente (sin sesión, rol anon) pide desde su mesa (M2, ya abierta) y la sala lo acepta.
+    const links = await owner.listTableMenuLinks();
+    const m2Link = links.find((l) => l.tableId === m2.id)!;
+    expect(m2Link.url).toBe(`https://turnofacil.es/carta?t=${m2Link.token}`);
+    expect(links.some((l) => l.tableId === floor.find((e) => e.label === "Pared")!.id)).toBe(false);
+    await expect(phone.listTableMenuLinks()).rejects.toThrow(/Solo el gerente/);
+    const guest = new SupabaseGuestMenu(client({ role: "anon" }));
+    const gmenu = await guest.loadGuestMenu(m2Link.token);
+    expect(gmenu).toMatchObject({ restaurantName: "Bar E2E", tableLabel: "M2", mode: "confirm" });
+    expect(gmenu.items.map((i) => i.name)).toEqual(expect.arrayContaining(["Caña", "Bravas"]));
+    await expect(guest.loadGuestMenu("no-existe-000000000")).rejects.toThrow(/no es válido/);
+    const gorder = await guest.submitGuestOrder(m2Link.token, { items: [{ menuItemId: cana.id, qty: 2, modifiers: [], note: "sin espuma" }], note: null, clientOpId: "e2e-1" });
+    expect(gorder.status).toBe("pending");
+    await guest.callStaff(m2Link.token, "waiter");
+    const pendingReq = await phone.listGuestRequests();
+    expect(pendingReq.map((r) => r.kind).sort()).toEqual(["order", "waiter"]);
+    expect(pendingReq.find((r) => r.kind === "order")!.items).toMatchObject([{ name: "Caña", qty: 2, unitPriceCents: 260, note: "sin espuma" }]);
+    await phone.resolveGuestRequest(gorder.requestId, "accept", { staffId: carlos.id });
+    await phone.resolveGuestRequest(pendingReq.find((r) => r.kind === "waiter")!.id, "done");
+    expect(await guest.guestRequestStatus(m2Link.token, [gorder.requestId])).toEqual([{ id: gorder.requestId, status: "accepted" }]);
+    const m2Ticket = (await phone.getOpenTicket(m2.id))!;
+    expect(m2Ticket.lines.filter((l) => l.name === "Caña" && l.qty === 2 && l.status === "sent" && l.note === "sin espuma")).toHaveLength(1);
+    expect(await phone.listGuestRequests()).toEqual([]);
+    const renewed = await owner.renewTableMenuLink(m2.id);
+    await expect(guest.loadGuestMenu(m2Link.token)).rejects.toThrow(/no es válido/);
+    expect((await guest.loadGuestMenu(renewed.token)).tableLabel).toBe("M2");
+    expect((await owner.updateSettings({ guestOrdering: "off" })).guestOrdering).toBe("off");
+    await expect(guest.loadGuestMenu(renewed.token)).rejects.toThrow(/no está disponible/);
+    await owner.updateSettings({ guestOrdering: "confirm" });
 
     // Fichaje: entrada, pausa, reanudar, salida.
     const t0 = new Date(Date.now() - 60_000).toISOString();

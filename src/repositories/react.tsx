@@ -2,25 +2,37 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import type { ChangedEntity, Repository } from "./Repository";
 import { RepositoryError } from "./Repository";
 import type { OnboardingService } from "./Onboarding";
+import type { GuestMenuService } from "./GuestMenu";
 
 const RepositoryContext = createContext<Repository | null>(null);
 const OnboardingContext = createContext<OnboardingService | null>(null);
+const GuestMenuContext = createContext<GuestMenuService | null>(null);
 
 export function RepositoryProvider({
   repository,
   onboarding = null,
+  guestMenu = null,
   children,
 }: {
   repository: Repository;
   /** Alta de locales nuevos (en demo, el propio DemoMemoryRepository). */
   onboarding?: OnboardingService | null;
+  /** Carta QR del cliente, para «Probar como cliente» dentro de la demo. */
+  guestMenu?: GuestMenuService | null;
   children: ReactNode;
 }) {
   return (
     <RepositoryContext.Provider value={repository}>
-      <OnboardingContext.Provider value={onboarding}>{children}</OnboardingContext.Provider>
+      <OnboardingContext.Provider value={onboarding}>
+        <GuestMenuContext.Provider value={guestMenu}>{children}</GuestMenuContext.Provider>
+      </OnboardingContext.Provider>
     </RepositoryContext.Provider>
   );
+}
+
+/** Carta QR del cliente en la misma app (solo demo); en producción el cliente abre /carta en su móvil. */
+export function useGuestMenu(): GuestMenuService | null {
+  return useContext(GuestMenuContext);
 }
 
 /** Servicio de alta de locales, o null si esta instalación no permite altas. */

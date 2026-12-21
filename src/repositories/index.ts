@@ -5,9 +5,12 @@ import { SupabaseRepository } from "./supabase/SupabaseRepository";
 import type { Repository } from "./Repository";
 import type { OnboardingService } from "./Onboarding";
 import { SupabaseOnboarding } from "./supabase/onboarding";
+import { SupabaseGuestMenu } from "./supabase/SupabaseGuestMenu";
+import type { GuestMenuService } from "./GuestMenu";
 
 export * from "./Repository";
 export * from "./Onboarding";
+export * from "./GuestMenu";
 export { DemoMemoryRepository } from "./demo/DemoMemoryRepository";
 export { SupabaseRepository } from "./supabase/SupabaseRepository";
 export { DEMO_RESTAURANT_ID } from "./demo/seed";
@@ -26,4 +29,9 @@ export function createSupabaseRepository(restaurantId: Id): Repository {
 /** Alta de un local nuevo con código de activación (el dueño debe haber entrado con su email). */
 export function createSupabaseOnboarding(): OnboardingService {
   return new SupabaseOnboarding(getSupabase());
+}
+
+/** Carta QR del cliente (sin sesión: RPC abiertas a anon con el token de la mesa). */
+export function createSupabaseGuestMenu(): GuestMenuService {
+  return new SupabaseGuestMenu(getSupabase());
 }

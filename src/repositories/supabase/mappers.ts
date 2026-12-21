@@ -1,3 +1,4 @@
+import { DEFAULT_GUEST_MODE, isGuestMode, type GuestRequest } from "../../domain/guest";
 /**
  * Filas de Supabase (snake_case) ⇄ modelo de dominio (camelCase).
  * Los tipos de fila reflejan el esquema real del proyecto (`supabase/SCHEMA_EXISTENTE.md`)
@@ -33,13 +34,38 @@ export interface RestaurantRow {
   alert_minutes: number;
   has_kitchen_display: boolean;
   tip_split_mode: Restaurant["tipSplitMode"];
+  guest_ordering?: string | null;
 }
+export const RESTAURANT_COLUMNS = "id, name, alert_minutes, has_kitchen_display, tip_split_mode, guest_ordering";
 export const toRestaurant = (r: RestaurantRow): Restaurant => ({
   id: r.id,
   name: r.name,
   alertMinutes: r.alert_minutes,
   hasKitchenDisplay: r.has_kitchen_display,
   tipSplitMode: r.tip_split_mode,
+  guestOrdering: isGuestMode(r.guest_ordering) ? r.guest_ordering : DEFAULT_GUEST_MODE,
+});
+
+export interface GuestRequestRow {
+  id: string;
+  table_id: string;
+  kind: GuestRequest["kind"];
+  items: GuestRequest["items"] | null;
+  note: string | null;
+  status: GuestRequest["status"];
+  created_at: string;
+  resolved_at: string | null;
+}
+export const GUEST_REQUEST_COLUMNS = "id, table_id, kind, items, note, status, created_at, resolved_at";
+export const toGuestRequest = (r: GuestRequestRow): GuestRequest => ({
+  id: r.id,
+  tableId: r.table_id,
+  kind: r.kind,
+  items: r.items ?? [],
+  note: r.note,
+  status: r.status,
+  createdAt: r.created_at,
+  resolvedAt: r.resolved_at,
 });
 
 export interface ZoneRow {

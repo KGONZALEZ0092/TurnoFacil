@@ -68,12 +68,12 @@ export function PickupBar({
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="fixed bottom-4 left-1/2 z-30 flex min-h-14 -translate-x-1/2 items-center gap-2 rounded-full bg-emerald-600 px-6 text-base font-extrabold text-white shadow-xl shadow-emerald-900/30"
+        className="pointer-events-auto flex min-h-14 items-center gap-2 rounded-full bg-emerald-600 px-6 text-base font-extrabold text-white shadow-xl shadow-emerald-900/30"
       >
         <BellRing className="h-5 w-5" aria-hidden="true" /> Para recoger ({count})
       </button>
       {open && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/60 sm:items-center sm:p-4" onClick={() => setOpen(false)}>
+        <div className="pointer-events-auto fixed inset-0 z-50 flex items-end justify-center bg-slate-950/60 sm:items-center sm:p-4" onClick={() => setOpen(false)}>
           <div
             role="dialog"
             aria-modal="true"

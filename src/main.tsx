@@ -2,7 +2,8 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App.jsx";
 import { ProductionApp } from "./app/ProductionApp";
-import { createDemoRepository, isSupabaseConfigured } from "./repositories";
+import { createDemoRepository, createSupabaseGuestMenu, isSupabaseConfigured } from "./repositories";
+import { GuestMenuPage } from "./features/guest/GuestMenuPage";
 import { memoryStorage, withOfflineQueue } from "./repositories/offline/OfflineRepository";
 import { RepositoryProvider } from "./repositories/react";
 import "./index.css";
@@ -20,13 +21,24 @@ function demoApp() {
   // La demo vive en memoria: su cola también (al recargar se reinicia todo).
   const repository = withOfflineQueue(demo, { storage: memoryStorage() });
   return (
-    <RepositoryProvider repository={repository} onboarding={demo}>
+    <RepositoryProvider repository={repository} onboarding={demo} guestMenu={demo}>
       <App />
     </RepositoryProvider>
   );
 }
 
-createRoot(document.getElementById("root")!).render(<StrictMode>{useSupabase ? <ProductionApp /> : demoApp()}</StrictMode>);
+// Carta QR del cliente: /carta?t=<token de la mesa>. Página pública, sin la app del equipo.
+const basePath = import.meta.env.BASE_URL.replace(/\/+$/, "");
+const guestToken = window.location.pathname.replace(basePath, "").replace(/\/+$/, "") === "/carta" ? new URLSearchParams(window.location.search).get("t") : null;
+
+function guestApp(token: string) {
+  const service = useSupabase ? createSupabaseGuestMenu() : createDemoRepository();
+  return <GuestMenuPage service={service} token={token} />;
+}
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>{guestToken ? guestApp(guestToken) : useSupabase ? <ProductionApp /> : demoApp()}</StrictMode>,
+);
 
 // La app abre aunque no haya conexión (service worker con la app en caché).
 if (import.meta.env.PROD && "serviceWorker" in navigator) {

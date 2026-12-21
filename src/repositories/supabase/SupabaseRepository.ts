@@ -5,6 +5,8 @@ import { linkStatus } from "../../domain/types";
 import { bindDeviceWithToken, confirmManagerBinding, getManagerBindRequest } from "./session";
 import { distributeTips } from "../../domain/tips";
 import { MAX_GUESTS, resolveModifiers, sameModifiers, sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
+import { GUEST_REQUEST_COLUMNS, RESTAURANT_COLUMNS, toGuestRequest, type GuestRequestRow } from "./mappers";
+import type { GuestRequest, TableMenuLink } from "../../domain/guest";
 import {
   reservationConflicts,
   sortReservations,
@@ -122,6 +124,7 @@ const REALTIME_TABLES: Record<string, ChangedEntity> = {
   time_entry_breaks: "time_entries",
   shifts: "rota",
   reservations: "reservations",
+  guest_requests: "guest_requests",
   bound_devices: "devices",
   manager_bind_requests: "devices",
   menu_items: "menu",
@@ -140,7 +143,7 @@ const ERROR_CODES: Record<string, RepositoryErrorCode> = {
   PGRST116: "not_found", // .single() sin filas
 };
 
-function toRepoError(error: PostgrestError | Error): RepositoryError {
+export function toRepoError(error: PostgrestError | Error): RepositoryError {
   // supabase-js devuelve los fallos de red como error sin código («TypeError: Failed to fetch»).
   if ("code" in error && typeof error.code === "string" && error.code !== "") {
     return new RepositoryError(ERROR_CODES[error.code] ?? "invalid", error.message);
@@ -196,7 +199,7 @@ export class SupabaseRepository implements Repository {
 
   async getRestaurant(): Promise<Restaurant> {
     const row = await this.run(
-      this.db.from("restaurants").select("id, name, alert_minutes, has_kitchen_display, tip_split_mode").eq("id", this.restaurantId).single<RestaurantRow>(),
+      this.db.from("restaurants").select(RESTAURANT_COLUMNS).eq("id", this.restaurantId).single<RestaurantRow>(),
     );
     return toRestaurant(row);
   }
@@ -210,9 +213,10 @@ export class SupabaseRepository implements Repository {
           ...(patch.alertMinutes !== undefined && { alert_minutes: patch.alertMinutes }),
           ...(patch.hasKitchenDisplay !== undefined && { has_kitchen_display: patch.hasKitchenDisplay }),
           ...(patch.tipSplitMode !== undefined && { tip_split_mode: patch.tipSplitMode }),
+          ...(patch.guestOrdering !== undefined && { guest_ordering: patch.guestOrdering }),
         })
         .eq("id", this.restaurantId)
-        .select("id, name, alert_minutes, has_kitchen_display, tip_split_mode")
+        .select(RESTAURANT_COLUMNS)
         .single<RestaurantRow>(),
     );
     return toRestaurant(row);
@@ -670,6 +674,39 @@ export class SupabaseRepository implements Repository {
   async seatReservation(id: Id, tableId: Id): Promise<Reservation> {
     const row = await this.run(this.db.rpc("seat_reservation", { p_reservation_id: id, p_table_id: tableId }).single<ReservationRow>());
     return toReservation(row);
+  }
+
+  // ─── Carta QR en las mesas ─────────────────────────────────────────────────
+
+  private menuUrl(token: string): string {
+    return `${this.linkBaseUrl}/carta?t=${encodeURIComponent(token)}`;
+  }
+
+  async listTableMenuLinks(): Promise<TableMenuLink[]> {
+    const rows = (await this.run(this.db.rpc("table_menu_links", { p_restaurant_id: this.restaurantId }))) as { table_id: string; token: string }[];
+    return rows.map((r) => ({ tableId: r.table_id, token: r.token, url: this.menuUrl(r.token) }));
+  }
+
+  async renewTableMenuLink(tableId: Id): Promise<TableMenuLink> {
+    const token = (await this.run(this.db.rpc("renew_table_menu_link", { p_table_id: tableId }))) as string;
+    return { tableId, token, url: this.menuUrl(token) };
+  }
+
+  async listGuestRequests(): Promise<GuestRequest[]> {
+    const rows = await this.run(
+      this.db
+        .from("guest_requests")
+        .select(GUEST_REQUEST_COLUMNS)
+        .eq("restaurant_id", this.restaurantId)
+        .eq("status", "pending")
+        .order("created_at")
+        .returns<GuestRequestRow[]>(),
+    );
+    return rows.map(toGuestRequest);
+  }
+
+  async resolveGuestRequest(id: Id, action: "accept" | "reject" | "done", opts: { staffId?: Id } = {}): Promise<void> {
+    await this.run(this.db.rpc("resolve_guest_request", { p_request_id: id, p_action: action, p_staff_id: opts.staffId ?? null }));
   }
 
   // ─── Caja ──────────────────────────────────────────────────────────────────

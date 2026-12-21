@@ -10,7 +10,7 @@ import {
   summarizePayments,
   QUICK_NOTES,
 } from "./domain";
-import { repoErrorMessage, useRepoQuery, useRepository } from "./repositories/react";
+import { repoErrorMessage, useGuestMenu, useRepoQuery, useRepository } from "./repositories/react";
 import { MenuEditor } from "./features/menu/MenuEditor";
 import { DeviceAccessPanel } from "./features/devices/DeviceAccessPanel";
 import { QrSheet } from "./features/devices/QrSheet";
@@ -28,6 +28,9 @@ import { TicketLines } from "./features/orders/TicketLines";
 import { SplitBill, rememberSharePaid } from "./features/orders/SplitBill";
 import { AllergenChips } from "./features/orders/AllergenChips";
 import { PickupBar } from "./features/orders/PickupBar";
+import { GuestRequestsBar } from "./features/guest/GuestRequestsBar";
+import { GuestMenuPage } from "./features/guest/GuestMenuPage";
+import { TableQrSheet } from "./features/guest/TableQrSheet";
 import { StatsPanel } from "./features/stats/StatsPanel";
 import { ReservationsPanel } from "./features/reservations/ReservationsPanel";
 import { nextBookingByTable } from "./domain/reservations";
@@ -283,6 +286,10 @@ export default function App({ production = null } = {}) {
   const { data: tableGroupsRaw } = useRepoQuery(["groups"], (r) => r.listTableGroups(), []);
   const { data: menuItems } = useRepoQuery(["menu"], (r) => r.listMenuItems(), []);
   const { data: openTickets } = useRepoQuery(["tickets"], (r) => r.listOpenTickets(), []);
+  const { data: guestRequests } = useRepoQuery(["guest_requests"], (r) => r.listGuestRequests(), []);
+  const guestMenu = useGuestMenu();
+  const [showTableQr, setShowTableQr] = useState(false);
+  const [guestPreviewToken, setGuestPreviewToken] = useState(null);
   const { data: payments } = useRepoQuery(["payments", "shift"], (r) => r.listShiftPayments(), []);
   const { data: staff } = useRepoQuery(["staff"], (r) => r.listStaff(), []);
   const { data: devices } = useRepoQuery(["devices"], (r) => r.listDevices(), []);
@@ -946,6 +953,20 @@ export default function App({ production = null } = {}) {
     return <QrSheet onClose={() => setShowQrSheet(false)} />;
   }
 
+  // Demo: la carta QR tal como la ve el cliente, con los mismos datos (el pedido llega a la sala).
+  if (guestPreviewToken && guestMenu) {
+    return <GuestMenuPage service={guestMenu} token={guestPreviewToken} onExit={() => setGuestPreviewToken(null)} />;
+  }
+  if (showTableQr) {
+    return (
+      <TableQrSheet
+        onClose={() => setShowTableQr(false)}
+        onPreview={guestMenu ? (token) => setGuestPreviewToken(token) : undefined}
+        onToast={showToast}
+      />
+    );
+  }
+
   // Kiosco de fichaje por PIN (tablet compartida). Solo en un dispositivo del local.
   if (showKiosk) {
     return <KioskScreen restaurantName={restaurant?.name ?? ""} onExit={() => setShowKiosk(false)} />;
@@ -1512,17 +1533,32 @@ export default function App({ production = null } = {}) {
           </div>
         </header>
         <OfflineStatusBar />
-        {hasKitchenDisplay && view === "floor" && (accessRole === "waiter" || accessRole === "manager") && !activeTableId && (
-          <PickupBar
-            tickets={openTickets}
-            tables={repoTables}
-            staffId={accessRole === "waiter" ? activeStaff?.id ?? null : null}
-            onToast={showToast}
-          />
-        )}
+        <div className="pointer-events-none fixed inset-x-0 bottom-4 z-30 flex flex-col items-center gap-2">
+          {(accessRole === "waiter" || accessRole === "manager") && (
+            <GuestRequestsBar
+              requests={guestRequests}
+              tables={repoTables}
+              staffId={activeStaff?.id ?? null}
+              hidden={!!activeTableId}
+              onToast={showToast}
+              onOpenTable={(tableId) => {
+                setView("floor");
+                setActiveTableId(tableId);
+              }}
+            />
+          )}
+          {hasKitchenDisplay && view === "floor" && (accessRole === "waiter" || accessRole === "manager") && !activeTableId && (
+            <PickupBar
+              tickets={openTickets}
+              tables={repoTables}
+              staffId={accessRole === "waiter" ? activeStaff?.id ?? null : null}
+              onToast={showToast}
+            />
+          )}
+        </div>
 
         {/* Contenido */}
-        <main className="mx-auto max-w-6xl p-4">
+        <main className="mx-auto max-w-6xl p-4 pb-40">
           {/* VISTA PLANO */}
           {view === "floor" && (
             <div className="space-y-3">
@@ -1700,6 +1736,11 @@ export default function App({ production = null } = {}) {
                             {minutes !== null && <span className="text-xs font-bold opacity-70">{minutes} min</span>}
                           </span>
                           {grp && <span className="text-xs font-bold">Unida: {grp.label}</span>}
+                          {guestRequests.some((g) => g.tableId === table.id) && (
+                            <span className="self-start rounded-md bg-amber-500 px-1.5 text-xs font-black text-slate-950">
+                              Cliente: {guestRequests.filter((g) => g.tableId === table.id).map((g) => (g.kind === "order" ? "pedido" : g.kind === "bill" ? "cuenta" : "camarero")).join(", ")}
+                            </span>
+                          )}
                           {bookingByTable.get(table.id) && (
                             <span className="self-start rounded-md bg-violet-600 px-1.5 text-xs font-bold text-white">
                               Reserva {new Date(bookingByTable.get(table.id).at).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })} · {bookingByTable.get(table.id).name}
@@ -2268,7 +2309,7 @@ export default function App({ production = null } = {}) {
           )}
 
           {/* VISTA AJUSTES (solo gerente) */}
-          {view === "settings" && accessRole === "manager" && <SettingsPanel onToast={showToast} />}
+          {view === "settings" && accessRole === "manager" && <SettingsPanel onToast={showToast} onTableQr={() => setShowTableQr(true)} />}
 
           {/* VISTA CARTA (solo gerente) */}
           {view === "menu" && accessRole === "manager" && <MenuEditor onToast={showToast} />}

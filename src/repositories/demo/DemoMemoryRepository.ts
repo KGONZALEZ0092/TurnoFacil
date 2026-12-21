@@ -78,6 +78,18 @@ import {
 import { createDemoState, createNewRestaurantState, type DemoEmail, type DemoState } from "./seed";
 import { formatActivationCode, normalizeActivationCode, validateOnboardingInput, type OnboardingInput } from "../../domain/onboarding";
 import type { ActivationResult, OnboardingService } from "../Onboarding";
+import type { GuestMenuService, GuestOrderResult } from "../GuestMenu";
+import {
+  guestRateCheck,
+  newGuestToken,
+  validateGuestCart,
+  isGuestMode,
+  type GuestCartItem,
+  type GuestMenu,
+  type GuestRequest,
+  type GuestRequestStatus,
+  type TableMenuLink,
+} from "../../domain/guest";
 
 const PRINTED_LABEL: Record<DeviceRole, string> = { waiter: "QR Sala", kitchen: "QR Cocina / Barra", manager: "QR Gerente" };
 const DEFAULT_DEVICE_LABEL: Record<DeviceRole, string> = { waiter: "Móvil sala", kitchen: "Pantalla cocina", manager: "Dispositivo gerente" };
@@ -99,7 +111,7 @@ const clone = <T,>(value: T): T => structuredClone(value);
  * reglas de negocio que el servidor (validaciones, cobro atómico, reparto
  * de propinas) para que la demo se comporte igual que producción.
  */
-export class DemoMemoryRepository implements Repository, OnboardingService {
+export class DemoMemoryRepository implements Repository, OnboardingService, GuestMenuService {
   readonly kind = "demo" as const;
 
   private state: DemoState;
@@ -235,6 +247,9 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
   async updateSettings(patch: Partial<RestaurantSettings>): Promise<Restaurant> {
     if (patch.alertMinutes !== undefined && (!Number.isInteger(patch.alertMinutes) || patch.alertMinutes < 1)) {
       throw new RepositoryError("invalid", "El umbral de demora debe ser un número entero de minutos");
+    }
+    if (patch.guestOrdering !== undefined && !isGuestMode(patch.guestOrdering)) {
+      throw new RepositoryError("invalid", "Modo de carta QR no válido");
     }
     if (patch.name !== undefined && !patch.name.trim()) {
       throw new RepositoryError("invalid", "El nombre del local no puede estar vacío");
@@ -936,6 +951,166 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
   }
 
   // ─── Dispositivos y QR ─────────────────────────────────────────────────────
+
+  // ─── Carta QR en las mesas ─────────────────────────────────────────────────
+
+  private menuUrl(token: string): string {
+    return `${this.linkBaseUrl}/carta?t=${encodeURIComponent(token)}`;
+  }
+
+  async listTableMenuLinks(): Promise<TableMenuLink[]> {
+    const out: TableMenuLink[] = [];
+    let created = false;
+    for (const t of this.state.elements.filter((e) => isServiceable(e.shape))) {
+      let link = this.state.tableMenuLinks.find((l) => l.tableId === t.id);
+      if (!link) {
+        link = { tableId: t.id, token: newGuestToken() };
+        this.state.tableMenuLinks.push(link);
+        created = true;
+      }
+      out.push({ tableId: t.id, token: link.token, url: this.menuUrl(link.token) });
+    }
+    if (created) this.emit("floor");
+    return out;
+  }
+
+  async renewTableMenuLink(tableId: Id): Promise<TableMenuLink> {
+    const table = this.findElement(tableId);
+    if (!isServiceable(table.shape)) throw new RepositoryError("invalid", "Solo las mesas y barras tienen QR de carta");
+    const token = newGuestToken();
+    this.state.tableMenuLinks = [...this.state.tableMenuLinks.filter((l) => l.tableId !== tableId), { tableId, token }];
+    // Lo que se pidió con el QR viejo y nadie ha visto se descarta.
+    this.state.guestRequests.forEach((r) => {
+      if (r.tableId === tableId && r.status === "pending") {
+        r.status = "rejected";
+        r.resolvedAt = this.nowIso();
+      }
+    });
+    this.emit("guest_requests");
+    return { tableId, token, url: this.menuUrl(token) };
+  }
+
+  async listGuestRequests(): Promise<GuestRequest[]> {
+    const tableIds = new Set(this.state.elements.map((e) => e.id));
+    return clone(
+      this.state.guestRequests
+        .filter((r) => r.status === "pending" && tableIds.has(r.tableId))
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+    );
+  }
+
+  async resolveGuestRequest(id: Id, action: "accept" | "reject" | "done", opts: { staffId?: Id } = {}): Promise<void> {
+    const req = this.state.guestRequests.find((r) => r.id === id);
+    if (!req) throw new RepositoryError("not_found", "Petición no encontrada");
+    if (req.status !== "pending") throw new RepositoryError("conflict", "Otro compañero ya la ha atendido");
+    if (action === "accept") {
+      if (req.kind !== "order") throw new RepositoryError("invalid", "Solo se aceptan pedidos");
+      this.applyGuestOrder(req, opts.staffId);
+    } else if (action === "done" && req.kind === "order") {
+      throw new RepositoryError("invalid", "Un pedido se acepta o se rechaza");
+    }
+    req.status = action === "accept" ? "accepted" : action === "reject" ? "rejected" : "done";
+    req.resolvedAt = this.nowIso();
+    this.emit("guest_requests");
+  }
+
+  /** Pasa el pedido del cliente a la comanda de la mesa ya enviado (primeros ya; segundos esperan a «Marchar»). */
+  private applyGuestOrder(req: GuestRequest, staffId?: Id): void {
+    // Se vuelve a validar contra la carta de ahora (puede haberse agotado algo desde que pidió).
+    const check = validateGuestCart(
+      req.items.map((i) => ({ menuItemId: i.menuItemId, qty: i.qty, note: i.note, modifiers: i.modifiers.map((m) => ({ groupId: m.groupId, optionId: m.optionId })) })),
+      this.state.menu,
+    );
+    if (!check.ok) throw new RepositoryError("conflict", check.error);
+    const ticket = this.openTicketFor(req.tableId, staffId);
+    const at = this.nowIso();
+    const autoReady = !this.state.restaurant.hasKitchenDisplay;
+    for (const it of check.items) {
+      const item = this.state.menu.find((m) => m.id === it.menuItemId)!;
+      const fires = autoReady || firesOnSend(item.course);
+      ticket.lines.push(
+        makeLine({
+          id: this.newId("ln"), menuItemId: item.id, name: item.name, priceCents: it.unitPriceCents, qty: it.qty, station: item.station,
+          note: it.note, status: autoReady ? "ready" : "sent", sentAt: at, firedAt: fires ? at : null, readyAt: autoReady ? at : null,
+          allergens: [...item.allergens], modifiers: it.modifiers, course: item.course,
+        }),
+      );
+    }
+    ticket.lastSentAt = at;
+    this.emit("tickets");
+  }
+
+  // Lado del cliente (GuestMenuService): solo con el token del QR de la mesa.
+
+  private guestTable(token: string) {
+    const link = this.state.tableMenuLinks.find((l) => l.token === token);
+    const table = link && this.state.elements.find((e) => e.id === link.tableId && isServiceable(e.shape));
+    if (!table) throw new RepositoryError("not_found", "Este QR ya no es válido. Pide la carta al camarero.");
+    if (this.state.restaurant.guestOrdering === "off") throw new RepositoryError("forbidden", "La carta digital no está disponible en este local.");
+    return table;
+  }
+
+  async loadGuestMenu(token: string): Promise<GuestMenu> {
+    const table = this.guestTable(token);
+    return {
+      restaurantName: this.state.restaurant.name,
+      tableLabel: table.label,
+      mode: this.state.restaurant.guestOrdering,
+      items: clone(sortMenu(this.state.menu.filter((m) => m.active))),
+    };
+  }
+
+  private readonly guestOps = new Map<string, GuestOrderResult>();
+
+  async submitGuestOrder(token: string, input: { items: GuestCartItem[]; note: string | null; clientOpId: string }): Promise<GuestOrderResult> {
+    const table = this.guestTable(token);
+    const opKey = `${table.id}:${input.clientOpId}`;
+    const prev = this.guestOps.get(opKey);
+    if (prev) return prev;
+    const mode = this.state.restaurant.guestOrdering;
+    if (mode !== "confirm" && mode !== "direct") throw new RepositoryError("forbidden", "En este local se pide al camarero.");
+    const check = validateGuestCart(input.items, this.state.menu, input.note);
+    if (!check.ok) throw new RepositoryError("invalid", check.error);
+    const recent = this.state.guestRequests.filter((r) => r.tableId === table.id);
+    const rate = guestRateCheck(recent, "order", this.now());
+    if (!rate.ok) throw new RepositoryError("conflict", rate.error);
+    const req: GuestRequest = {
+      id: this.newId("gr"), tableId: table.id, kind: "order", items: check.items, note: input.note?.trim() || null,
+      status: "pending", createdAt: this.nowIso(), resolvedAt: null,
+    };
+    this.state.guestRequests.push(req);
+    // Directo solo si un camarero ya abrió la mesa (si no, lo confirma sala).
+    if (mode === "direct" && this.findOpenTicket(table.id)) {
+      this.applyGuestOrder(req);
+      req.status = "accepted";
+      req.resolvedAt = this.nowIso();
+    }
+    this.emit("guest_requests");
+    const result: GuestOrderResult = { requestId: req.id, status: req.status === "accepted" ? "accepted" : "pending" };
+    this.guestOps.set(opKey, result);
+    return result;
+  }
+
+  async callStaff(token: string, kind: "waiter" | "bill"): Promise<void> {
+    const table = this.guestTable(token);
+    const recent = this.state.guestRequests.filter((r) => r.tableId === table.id);
+    if (recent.some((r) => r.kind === kind && r.status === "pending")) return;
+    const rate = guestRateCheck(recent, kind, this.now());
+    if (!rate.ok) throw new RepositoryError("conflict", rate.error);
+    this.state.guestRequests.push({
+      id: this.newId("gr"), tableId: table.id, kind, items: [], note: null, status: "pending", createdAt: this.nowIso(), resolvedAt: null,
+    });
+    if (kind === "bill" && table.status === "occupied") {
+      table.status = "bill_requested";
+      this.emit("floor");
+    }
+    this.emit("guest_requests");
+  }
+
+  async guestRequestStatus(token: string, ids: Id[]): Promise<{ id: Id; status: GuestRequestStatus }[]> {
+    const table = this.guestTable(token);
+    return this.state.guestRequests.filter((r) => r.tableId === table.id && ids.includes(r.id)).map((r) => ({ id: r.id, status: r.status }));
+  }
 
   private linkUrl(token: string): string {
     return `${this.linkBaseUrl}/vincular?token=${encodeURIComponent(token)}`;

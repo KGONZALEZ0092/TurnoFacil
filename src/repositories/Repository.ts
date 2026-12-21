@@ -1,4 +1,5 @@
 import type { Reservation, ReservationInput, ReservationStatus } from "../domain/reservations";
+import type { GuestRequest, TableMenuLink } from "../domain/guest";
 import type {
   ClosedOrder,
   BoundDevice,
@@ -168,6 +169,19 @@ export interface Repository {
   /** Sienta la reserva en una mesa: la mesa pasa a ocupada con los comensales anotados. */
   seatReservation(id: Id, tableId: Id): Promise<Reservation>;
 
+  // Carta QR en las mesas (pedidos del cliente)
+  /** QR de la carta de cada mesa (los crea si faltan). Solo gerente. */
+  listTableMenuLinks(): Promise<TableMenuLink[]>;
+  /** QR nuevo para la mesa: el anterior deja de funcionar. Solo gerente. */
+  renewTableMenuLink(tableId: Id): Promise<TableMenuLink>;
+  /** Pedidos y avisos de clientes sin atender (y los de los últimos minutos, para la sala). */
+  listGuestRequests(): Promise<GuestRequest[]>;
+  /**
+   * Sala atiende una petición: `accept` pasa el pedido a la comanda y lo envía a barra/cocina;
+   * `reject` lo descarta; `done` marca atendido un aviso (camarero / cuenta).
+   */
+  resolveGuestRequest(id: Id, action: "accept" | "reject" | "done", opts?: { staffId?: Id }): Promise<void>;
+
   // Dispositivos y QR de vinculación (gestión: solo gerente)
   listDevices(): Promise<BoundDevice[]>;
   revokeDevice(deviceId: Id): Promise<void>;
@@ -258,7 +272,8 @@ export type ChangedEntity =
   | "devices"
   | "menu"
   | "rota"
-  | "reservations";
+  | "reservations"
+  | "guest_requests";
 
 export type ChangeListener = (entity: ChangedEntity) => void;
 

@@ -1,3 +1,4 @@
+import type { GuestOrderingMode } from "./guest";
 /**
  * Modelo de dominio de TurnoFácil.
  *
@@ -32,9 +33,11 @@ export interface Restaurant {
   /** `false` = local sin pantalla en cocina: se sirve/cobra sin esperar al KDS. */
   hasKitchenDisplay: boolean;
   tipSplitMode: TipSplitMode;
+  /** Carta QR en las mesas: qué puede hacer el cliente (ver `domain/guest`). */
+  guestOrdering: GuestOrderingMode;
 }
 
-export type RestaurantSettings = Pick<Restaurant, "name" | "alertMinutes" | "hasKitchenDisplay" | "tipSplitMode">;
+export type RestaurantSettings = Pick<Restaurant, "name" | "alertMinutes" | "hasKitchenDisplay" | "tipSplitMode" | "guestOrdering">;
 
 // ─── Plano ────────────────────────────────────────────────────────────────────
 

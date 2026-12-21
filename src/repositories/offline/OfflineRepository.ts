@@ -873,6 +873,13 @@ export class OfflineRepository implements Repository {
   upsertReservation: Repository["upsertReservation"] = (input) => this.inner.upsertReservation(input);
   setReservationStatus: Repository["setReservationStatus"] = (id, status) => this.inner.setReservationStatus(id, status);
   seatReservation: Repository["seatReservation"] = (id, tableId) => this.inner.seatReservation(id, tableId);
+  // Carta QR: los pedidos de clientes llegan por el servidor; sin red no hay nada nuevo que ver.
+  listTableMenuLinks: Repository["listTableMenuLinks"] = () => this.inner.listTableMenuLinks();
+  renewTableMenuLink: Repository["renewTableMenuLink"] = (tableId) => this.inner.renewTableMenuLink(tableId);
+  listGuestRequests() {
+    return this.read("listGuestRequests", [], () => this.inner.listGuestRequests());
+  }
+  resolveGuestRequest: Repository["resolveGuestRequest"] = (id, action, opts) => this.inner.resolveGuestRequest(id, action, opts);
 
   listRotaShifts(range: { from: string; to: string }) {
     return this.read("listRotaShifts", [range], () => this.inner.listRotaShifts(range));
