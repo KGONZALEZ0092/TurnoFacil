@@ -28,6 +28,9 @@ import { TicketLines } from "./features/orders/TicketLines";
 import { SplitBill, rememberSharePaid } from "./features/orders/SplitBill";
 import { AllergenChips } from "./features/orders/AllergenChips";
 import { PickupBar } from "./features/orders/PickupBar";
+import { StatsPanel } from "./features/stats/StatsPanel";
+import { ReservationsPanel } from "./features/reservations/ReservationsPanel";
+import { nextBookingByTable } from "./domain/reservations";
 import { isHeld, isOnKds, kitchenStartedAt, planCheckout, ticketTotals } from "./domain/order";
 import { modifiersLabel } from "./domain/menu";
 import { buildReceipt } from "./domain";
@@ -74,6 +77,8 @@ import {
   BookOpen,
   Settings,
   ReceiptEuro,
+  BarChart3,
+  CalendarDays,
   Mail,
   Store,
 } from "lucide-react";
@@ -269,6 +274,12 @@ export default function App({ production = null } = {}) {
   const { data: restaurant } = useRepoQuery(["restaurant"], (r) => r.getRestaurant(), null);
   const { data: zones } = useRepoQuery(["floor"], (r) => r.listZones(), []);
   const { data: repoTables } = useRepoQuery(["floor"], (r) => r.listFloorElements(), []);
+  const { data: upcomingReservations } = useRepoQuery(
+    ["reservations"],
+    (r) => r.listReservations({ from: new Date(Date.now() - 3 * 3600_000).toISOString(), to: new Date(Date.now() + 3 * 3600_000).toISOString() }),
+    [],
+  );
+  const bookingByTable = useMemo(() => nextBookingByTable(upcomingReservations), [upcomingReservations]);
   const { data: tableGroupsRaw } = useRepoQuery(["groups"], (r) => r.listTableGroups(), []);
   const { data: menuItems } = useRepoQuery(["menu"], (r) => r.listMenuItems(), []);
   const { data: openTickets } = useRepoQuery(["tickets"], (r) => r.listOpenTickets(), []);
@@ -1397,8 +1408,10 @@ export default function App({ production = null } = {}) {
       ? [
           { id: "floor", label: "Plano", icon: LayoutGrid },
           { id: "kds", label: "Comandas", icon: ClipboardList },
+          { id: "reservations", label: "Reservas", icon: CalendarDays },
           { id: "cash", label: "Caja", icon: Wallet },
           { id: "orders", label: "Pedidos", icon: ReceiptEuro },
+          { id: "stats", label: "Estadísticas", icon: BarChart3 },
           { id: "menu", label: "Carta", icon: BookOpen },
           { id: "team", label: "Equipo", icon: Users },
           { id: "settings", label: "Ajustes", icon: Settings },
@@ -1407,6 +1420,7 @@ export default function App({ production = null } = {}) {
         ? [
             { id: "floor", label: "Plano", icon: LayoutGrid },
             { id: "kds", label: "Comandas", icon: ClipboardList },
+            { id: "reservations", label: "Reservas", icon: CalendarDays },
           ]
         : [{ id: "kds", label: "Comandas", icon: ClipboardList }];
 
@@ -1686,6 +1700,11 @@ export default function App({ production = null } = {}) {
                             {minutes !== null && <span className="text-xs font-bold opacity-70">{minutes} min</span>}
                           </span>
                           {grp && <span className="text-xs font-bold">Unida: {grp.label}</span>}
+                          {bookingByTable.get(table.id) && (
+                            <span className="self-start rounded-md bg-violet-600 px-1.5 text-xs font-bold text-white">
+                              Reserva {new Date(bookingByTable.get(table.id).at).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })} · {bookingByTable.get(table.id).name}
+                            </span>
+                          )}
                           <span className="flex items-end justify-between gap-2">
                             <span className="text-sm font-bold">{meta.label}</span>
                             <span className="text-base font-black">{subtotal > 0 ? fmtEur(subtotal) : `${table.seats} pax`}</span>
@@ -1762,6 +1781,11 @@ export default function App({ production = null } = {}) {
                                 : subtotal > 0
                                   ? `${fmtEur(subtotal)} · ${table.seats} pax`
                                   : `${meta.label} · ${table.seats} pax`}
+                            </div>
+                          )}
+                          {!isStructural && floorMode !== "edit" && bookingByTable.get(table.id) && (
+                            <div className="mt-0.5 rounded bg-violet-600 px-1 text-[10px] font-bold text-white" title={`Reserva: ${bookingByTable.get(table.id).name}`}>
+                              R {new Date(bookingByTable.get(table.id).at).toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })}
                             </div>
                           )}
                         </div>
@@ -2238,6 +2262,10 @@ export default function App({ production = null } = {}) {
 
           {/* VISTA PEDIDOS (solo gerente): histórico y reimpresión de tickets */}
           {view === "orders" && accessRole === "manager" && <OrderHistory restaurant={restaurant} staff={staff} />}
+          {view === "stats" && accessRole === "manager" && <StatsPanel staff={staff} />}
+          {view === "reservations" && (accessRole === "manager" || accessRole === "waiter") && (
+            <ReservationsPanel tables={repoTables} onToast={showToast} />
+          )}
 
           {/* VISTA AJUSTES (solo gerente) */}
           {view === "settings" && accessRole === "manager" && <SettingsPanel onToast={showToast} />}

@@ -866,6 +866,14 @@ export class OfflineRepository implements Repository {
   requestShiftSwap: Repository["requestShiftSwap"] = (input) => this.inner.requestShiftSwap(input);
   resolveShiftSwap: Repository["resolveShiftSwap"] = (input) => this.inner.resolveShiftSwap(input);
 
+  // Reservas: se consultan sin red (lo último guardado); cambiarlas exige conexión.
+  listReservations(range: { from: IsoDateTime; to: IsoDateTime }) {
+    return this.read("listReservations", [range], () => this.inner.listReservations(range));
+  }
+  upsertReservation: Repository["upsertReservation"] = (input) => this.inner.upsertReservation(input);
+  setReservationStatus: Repository["setReservationStatus"] = (id, status) => this.inner.setReservationStatus(id, status);
+  seatReservation: Repository["seatReservation"] = (id, tableId) => this.inner.seatReservation(id, tableId);
+
   listRotaShifts(range: { from: string; to: string }) {
     return this.read("listRotaShifts", [range], () => this.inner.listRotaShifts(range));
   }

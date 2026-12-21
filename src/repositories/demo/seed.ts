@@ -1,4 +1,5 @@
 import { makeLine, makeTicket } from "../../domain/order";
+import type { Reservation } from "../../domain/reservations";
 import { addDays, buildRotaShift, slotTimes, toLocalDate, weekStart, type RotaShift, type ShiftSlot } from "../../domain/rota";
 import type {
   BoundDevice,
@@ -36,6 +37,7 @@ export interface DemoState {
   timeEntries: TimeEntry[];
   /** Cuadrante (turnos planificados). */
   rota: RotaShift[];
+  reservations: Reservation[];
   devices: BoundDevice[];
   deviceLinks: (DeviceLink & { token: string })[];
   /** Email del dueño: recibe los códigos para vincular dispositivos de gerente. */
@@ -59,6 +61,25 @@ export interface DemoEmail {
 export const DEMO_RESTAURANT_ID = "demo-bar-la-esquina";
 
 const minutesAgo = (min: number, now: number) => new Date(now - min * 60_000).toISOString();
+
+function demoReservations(now: number): Reservation[] {
+  const r = (over: Partial<Reservation> & Pick<Reservation, "id" | "name" | "partySize" | "at">): Reservation => ({
+    kind: "booking", phone: null, durationMin: 90, tableIds: [], note: null, status: "booked", createdAt: minutesAgo(600, now), seatedAt: null, ...over,
+  });
+  const at = (minFromNow: number) => {
+    // Redondeado a cuartos de hora, como se reserva de verdad.
+    const d = new Date(now + minFromNow * 60_000);
+    d.setMinutes(Math.round(d.getMinutes() / 15) * 15, 0, 0);
+    return d.toISOString();
+  };
+  return [
+    r({ id: "res-garcia", name: "Familia García", partySize: 6, at: at(45), tableIds: ["m4"], phone: "600 123 456", note: "Trona para un bebé" }),
+    r({ id: "res-pedro", name: "Pedro", partySize: 4, at: minutesAgo(20, now), tableIds: ["m5"], phone: "611 222 333" }),
+    r({ id: "res-lucia", name: "Lucía", partySize: 2, at: at(150), note: "Terraza si hace bueno" }),
+    r({ id: "res-cumple", name: "Cumpleaños Andrea", partySize: 8, at: at(24 * 60 + 60), phone: "622 444 555", durationMin: 150, note: "Traen tarta" }),
+    r({ id: "wait-ana", kind: "walkin", name: "Ana", partySize: 3, at: minutesAgo(8, now), createdAt: minutesAgo(8, now), status: "waiting" }),
+  ];
+}
 
 /** Plantilla semanal de la demo: persona → turno por día (0 = lunes). */
 const DEMO_ROTA: Record<string, Partial<Record<number, ShiftSlot>>> = {
@@ -276,6 +297,7 @@ export function createDemoState(now: number = Date.now()): DemoState {
     ],
     pins: { s1: "1234", s2: "2345", s3: "3456", s4: "4567" },
     rota,
+    reservations: demoReservations(now),
     timeEntries: [
       ...history,
       { id: "te1", staffId: "s1", action: "in", at: minutesAgo(390, now), correctionReason: null },
@@ -358,6 +380,7 @@ export function createNewRestaurantState(input: {
     pins: { owner: input.managerPin },
     timeEntries: [],
     rota: [],
+    reservations: [],
     devices: [],
     deviceLinks: [
       printed("qr_sala", "waiter", "QR Sala"),

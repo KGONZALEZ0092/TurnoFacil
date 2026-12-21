@@ -142,6 +142,23 @@ describe.skipIf(!URL_ || !SECRET)("SupabaseRepository contra el esquema real (Po
     expect(rest.subtotalCents).toBe(1215);
     expect(await phone.getOpenTicket(m2.id)).toBeNull();
 
+    // Reservas: el camarero apunta una y sienta a alguien de la lista de espera.
+    const soon = new Date(Date.now() + 3 * 3_600_000).toISOString();
+    const booking = await phone.upsertReservation({ kind: "booking", name: "García", partySize: 4, at: soon, tableIds: [m1.id], phone: "600 111 222" });
+    expect(booking).toMatchObject({ status: "booked", phone: "600 111 222", tableIds: [m1.id] });
+    await expect(phone.upsertReservation({ kind: "booking", name: "Otro", partySize: 2, at: soon, tableIds: [m1.id] })).rejects.toThrow(/ya está reservada/);
+    const walkin = await phone.upsertReservation({ kind: "walkin", name: "Ana", partySize: 3, at: new Date().toISOString() });
+    expect(walkin.status).toBe("waiting");
+    await owner.setTableStatus(m2.id, "free");
+    const seated = await phone.seatReservation(walkin.id, m2.id);
+    expect(seated).toMatchObject({ status: "seated", tableIds: [m2.id] });
+    expect((await phone.getOpenTicket(m2.id))?.guests).toBe(3);
+    const today = await owner.listReservations({ from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 6 * 3_600_000).toISOString() });
+    expect(today.map((r) => [r.name, r.status])).toEqual([["García", "booked"], ["Ana", "seated"]]);
+    expect((await phone.setReservationStatus(booking.id, "cancelled")).status).toBe("cancelled");
+    // Deja M2 como estaba.
+    await owner.setTableStatus(m2.id, "free");
+
     // Fichaje: entrada, pausa, reanudar, salida.
     const t0 = new Date(Date.now() - 60_000).toISOString();
     for (const a of ["in", "pause", "resume", "out"] as const) expect((await phone.clock(carlos.id, a)).action).toBe(a);

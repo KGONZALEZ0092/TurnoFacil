@@ -183,6 +183,9 @@ export interface ClosedOrder {
   lines: TicketLine[];
   openedAt: IsoDateTime | null;
   waiterStaffId: Id | null;
+  /** Comensales y descuento de la comanda (si se conocen). */
+  guests?: number | null;
+  discountPct?: number;
 }
 
 export interface Payment {

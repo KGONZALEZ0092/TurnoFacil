@@ -233,6 +233,34 @@ select pg_temp.check((select status = 'closed' and paid_cents = 2520 from public
 select pg_temp.check((select bool_and(paid_qty = qty) from public.order_items where id = current_setting('tf.burger')::uuid), 'al cerrar, todo queda cobrado');
 select pg_temp.check((select count(*) = 3 and sum(subtotal_cents) = 2520 from public.tf_checkouts where order_id = current_setting('tf.t2')::uuid), 'tres cobros que suman la cuenta');
 
+-- ── Reservas y lista de espera ──────────────────────────────────────────────
+insert into public.reservations (restaurant_id, kind, name, party_size, starts_at, table_ids)
+values (current_setting('tf.rid')::uuid, 'booking', 'Familia García', 3, now() + interval '1 hour', array[current_setting('tf.m1')::uuid]);
+insert into public.reservations (restaurant_id, kind, name, party_size, starts_at, status)
+values (current_setting('tf.rid')::uuid, 'walkin', 'Ana', 2, now(), 'waiting');
+select pg_temp.check((select count(*) = 2 from public.reservations), 'el camarero apunta reservas y lista de espera');
+select pg_temp.expect_error($$ insert into public.reservations (restaurant_id, name, party_size, starts_at, status) values (current_setting('tf.rid')::uuid, 'X', 2, now(), 'seated') $$, '%row-level security%');
+select pg_temp.expect_error($$ update public.reservations set status = 'seated' where name = 'Ana' $$, '%row-level security%');
+select pg_temp.expect_error($$ select public.seat_reservation((select id from public.reservations where name = 'Ana'), current_setting('tf.m1')::uuid) $$, '%ocupada%');
+update public.tables set status = 'free' where id = current_setting('tf.m1')::uuid;
+select public.seat_reservation((select id from public.reservations where name = 'Ana'), current_setting('tf.m1')::uuid);
+select pg_temp.check((select status = 'seated' and seated_at is not null from public.reservations where name = 'Ana'), 'sentar marca la reserva como sentada');
+select pg_temp.check((select guests = 2 from public.orders where table_id = current_setting('tf.m1')::uuid and status = 'open'), 'y abre la comanda con los comensales');
+select pg_temp.check((select status = 'occupied' from public.tables where id = current_setting('tf.m1')::uuid), 'y la mesa queda ocupada');
+select pg_temp.expect_error($$ select public.seat_reservation((select id from public.reservations where name = 'Familia García'), current_setting('tf.m1')::uuid) $$, '%ocupada%');
+select pg_temp.expect_error($$ select public.seat_reservation((select id from public.reservations where name = 'Ana'), current_setting('tf.m1')::uuid) $$, '%ya no está pendiente%');
+update public.reservations set status = 'no_show' where name = 'Familia García';
+select pg_temp.check((select status = 'no_show' from public.reservations where name = 'Familia García'), 'marcar «no vino»');
+-- Se deja la mesa como estaba para lo que sigue.
+reset role;
+delete from public.orders where table_id = current_setting('tf.m1')::uuid and status = 'open';
+update public.tables set status = 'cleaning' where id = current_setting('tf.m1')::uuid;
+set role authenticated;
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000b","email":"b@chiringuito.es"}', false);
+select pg_temp.check((select count(*) = 0 from public.reservations), 'otro local no ve las reservas (ni los teléfonos)');
+select pg_temp.expect_error($$ select public.seat_reservation((select id from public.reservations limit 1), current_setting('tf.m1')::uuid) $$, '%');
+select set_config('request.jwt.claims', '{"sub":"00000000-0000-0000-0000-00000000000d","is_anonymous":true}', false);
+
 -- Fichajes
 select public.clock_staff(current_setting('tf.carlos')::uuid, 'in');
 select pg_temp.expect_error($$ select public.clock_staff(current_setting('tf.carlos')::uuid, 'in') $$, '%No se puede fichar%');

@@ -1,3 +1,4 @@
+import type { Reservation, ReservationInput, ReservationStatus } from "../domain/reservations";
 import type {
   ClosedOrder,
   BoundDevice,
@@ -157,6 +158,16 @@ export interface Repository {
   /** Solo gerente: aprobar (el turno pasa a otra persona) o rechazar un cambio pedido. */
   resolveShiftSwap(input: ShiftSwapResolution): Promise<RotaShift>;
 
+  // Reservas y lista de espera (sala y gerente)
+  /** Reservas con hora dentro del rango y, además, toda la lista de espera activa. */
+  listReservations(range: { from: IsoDateTime; to: IsoDateTime }): Promise<Reservation[]>;
+  /** Crea o cambia una reserva (o alguien en lista de espera). Rechaza mesas ya reservadas a esa hora. */
+  upsertReservation(input: ReservationInput): Promise<Reservation>;
+  /** No vino, cancelada o volver a activa. */
+  setReservationStatus(id: Id, status: Exclude<ReservationStatus, "seated">): Promise<Reservation>;
+  /** Sienta la reserva en una mesa: la mesa pasa a ocupada con los comensales anotados. */
+  seatReservation(id: Id, tableId: Id): Promise<Reservation>;
+
   // Dispositivos y QR de vinculación (gestión: solo gerente)
   listDevices(): Promise<BoundDevice[]>;
   revokeDevice(deviceId: Id): Promise<void>;
@@ -246,7 +257,8 @@ export type ChangedEntity =
   | "time_entries"
   | "devices"
   | "menu"
-  | "rota";
+  | "rota"
+  | "reservations";
 
 export type ChangeListener = (entity: ChangedEntity) => void;
 

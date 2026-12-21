@@ -6,6 +6,7 @@
  */
 import { shiftDate, slotOf, type RotaShift } from "../../domain/rota";
 import { normalizeAllergens } from "../../domain/menu";
+import type { Reservation } from "../../domain/reservations";
 import type {
   Course,
   LineModifier,
@@ -426,4 +427,35 @@ export const toDeviceLink = (r: DeviceLinkRow): DeviceLink => ({
   revokedAt: r.revoked_at,
   usedAt: r.used_at,
   createdAt: r.created_at,
+});
+
+/** Tabla `reservations` (la añade la migración de TurnoFácil). */
+export interface ReservationRow {
+  id: string;
+  kind: Reservation["kind"];
+  name: string;
+  phone: string | null;
+  party_size: number;
+  starts_at: string;
+  duration_min: number;
+  table_ids: string[];
+  note: string | null;
+  status: Reservation["status"];
+  created_at: string;
+  seated_at: string | null;
+}
+export const RESERVATION_COLUMNS = "id, kind, name, phone, party_size, starts_at, duration_min, table_ids, note, status, created_at, seated_at";
+export const toReservation = (r: ReservationRow): Reservation => ({
+  id: r.id,
+  kind: r.kind,
+  name: r.name,
+  phone: r.phone,
+  partySize: r.party_size,
+  at: r.starts_at,
+  durationMin: r.duration_min,
+  tableIds: r.table_ids ?? [],
+  note: r.note,
+  status: r.status,
+  createdAt: r.created_at,
+  seatedAt: r.seated_at,
 });

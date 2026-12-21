@@ -94,7 +94,8 @@ declare
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
     'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat',
     'clock_staff_by_pin', 'correct_work_session', 'request_shift_swap', 'resolve_shift_swap', 'tf_shifts_guard',
-    'tf_order_items_price', 'tf_orders_guard', 'tf_manager_ok', 'adjust_order_line', 'set_order_discount'];
+    'tf_order_items_price', 'tf_orders_guard', 'tf_manager_ok', 'adjust_order_line', 'set_order_discount',
+    'seat_reservation'];
 begin
   -- 1) Columnas
   foreach v in array required_cols loop
@@ -294,6 +295,24 @@ alter table public.orders
   add column if not exists discount_reason text,
   add column if not exists discount_by_staff_id uuid references public.staff_members (id) on delete set null,
   add column if not exists paid_cents integer not null default 0 check (paid_cents >= 0);
+
+-- Reservas y lista de espera (kind 'walkin': llegan sin reservar y esperan mesa).
+create table public.reservations (
+  id uuid primary key default gen_random_uuid(),
+  restaurant_id uuid not null references public.restaurants (id) on delete cascade,
+  kind text not null default 'booking' check (kind in ('booking', 'walkin')),
+  name text not null check (length(btrim(name)) between 1 and 60),
+  phone text check (phone is null or length(phone) <= 20),
+  party_size integer not null check (party_size between 1 and 60),
+  starts_at timestamptz not null,
+  duration_min integer not null default 90 check (duration_min between 30 and 360),
+  table_ids uuid[] not null default '{}',
+  note text check (note is null or length(note) <= 200),
+  status text not null default 'booked' check (status in ('booked', 'waiting', 'seated', 'no_show', 'cancelled')),
+  created_at timestamptz not null default now(),
+  seated_at timestamptz
+);
+create index reservations_day_idx on public.reservations (restaurant_id, starts_at);
 
 create table public.tip_allocations (
   restaurant_id uuid not null references public.restaurants (id) on delete cascade,
@@ -615,6 +634,14 @@ create policy tf_zones_select on public.zones for select to authenticated using 
 create policy tf_zones_write on public.zones for all to authenticated
   using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
 create policy tf_menu_items_select on public.menu_items for select to authenticated using (public.tf_is_member(restaurant_id));
+alter table public.reservations enable row level security;
+-- Sala y gerencia llevan las reservas (cocina también las ve para prever).
+create policy tf_reservations_select on public.reservations for select to authenticated using (public.tf_is_member(restaurant_id));
+create policy tf_reservations_write on public.reservations for insert to authenticated
+  with check (public.tf_role(restaurant_id) in ('owner', 'manager', 'waiter') and status in ('booked', 'waiting'));
+create policy tf_reservations_update on public.reservations for update to authenticated
+  using (public.tf_role(restaurant_id) in ('owner', 'manager', 'waiter'))
+  with check (public.tf_role(restaurant_id) in ('owner', 'manager', 'waiter') and status <> 'seated');
 create policy tf_menu_items_write on public.menu_items for all to authenticated
   using (public.tf_is_manager(restaurant_id)) with check (public.tf_is_manager(restaurant_id));
 
@@ -669,6 +696,8 @@ create policy tf_manager_bind_requests_select on public.manager_bind_requests fo
 -- 6. Permisos por columna (los hashes de PIN y de tokens nunca salen del servidor)
 -- ─────────────────────────────────────────────────────────────────────────────
 
+revoke all on public.reservations from anon, authenticated;
+grant select, insert, update on public.reservations to authenticated;
 revoke all on public.menu_items, public.tip_allocations, public.time_entry_breaks, public.manager_bind_requests,
   public.email_outbox, public.activation_codes, public.activation_attempts from anon, authenticated;
 revoke all on public.pin_auth_attempts, public.email_outbox, public.activation_codes, public.activation_attempts from authenticated;
@@ -1193,6 +1222,44 @@ begin
   where id = v_order.id;
   perform set_config('tf.trusted', 'off', true);
   return 'ok';
+end;
+$$;
+
+-- Sentar una reserva (o a alguien de la lista de espera): mesa ocupada con la comanda abierta y los
+-- comensales anotados. Atómico, para que dos camareros no sienten a dos grupos en la misma mesa.
+create function public.seat_reservation(p_reservation_id uuid, p_table_id uuid)
+returns public.reservations
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_res public.reservations;
+  v_table public.tables;
+begin
+  select * into v_res from public.reservations r where r.id = p_reservation_id for update;
+  if v_res.id is null or public.tf_role(v_res.restaurant_id) not in ('owner', 'manager', 'waiter') then
+    raise exception 'Reserva no encontrada' using errcode = 'P0002';
+  end if;
+  if v_res.status not in ('booked', 'waiting') then
+    raise exception 'Esta reserva ya no está pendiente' using errcode = 'P0001';
+  end if;
+  select * into v_table from public.tables t
+   where t.id = p_table_id and t.restaurant_id = v_res.restaurant_id and t.archived_at is null for update;
+  if v_table.id is null or v_table.shape not in ('square', 'rect', 'circle', 'bar') then
+    raise exception 'Elige una mesa' using errcode = '22023';
+  end if;
+  if v_table.status in ('occupied', 'bill_requested')
+     or exists (select 1 from public.orders o where o.table_id = p_table_id and o.status = 'open') then
+    raise exception 'La mesa % está ocupada', v_table.label using errcode = 'P0001';
+  end if;
+  insert into public.orders (restaurant_id, table_id, guests) values (v_res.restaurant_id, p_table_id, least(v_res.party_size, 99));
+  update public.tables set status = 'occupied' where id = p_table_id;
+  update public.reservations set status = 'seated', seated_at = now(),
+         table_ids = case when p_table_id = any (table_ids) then table_ids else array[p_table_id] end
+   where id = p_reservation_id
+  returning * into v_res;
+  return v_res;
 end;
 $$;
 
@@ -1974,7 +2041,7 @@ declare
     'rotate_printed_link', 'get_printed_link', 'revoke_device_link', 'redeem_device_link',
     'confirm_manager_binding', 'get_manager_bind_request', 'decide_manager_bind_request', 'device_heartbeat',
     'clock_staff_by_pin', 'correct_work_session', 'request_shift_swap', 'resolve_shift_swap',
-    'adjust_order_line', 'set_order_discount'];
+    'adjust_order_line', 'set_order_discount', 'seat_reservation'];
 begin
   for f in select p.oid::regprocedure as sig, p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
             where n.nspname = 'public' and p.proname = any (internal || client) loop
@@ -2004,7 +2071,7 @@ begin
   end if;
   foreach t in array array['restaurants', 'tables', 'table_groups', 'orders', 'order_items', 'payments',
                            'cash_shifts', 'staff_members', 'time_entries', 'time_entry_breaks', 'bound_devices',
-                           'menu_items', 'manager_bind_requests', 'zones', 'shifts'] loop
+                           'menu_items', 'manager_bind_requests', 'zones', 'shifts', 'reservations'] loop
     if not exists (select 1 from pg_publication_tables
                     where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = t) then
       execute format('alter publication supabase_realtime add table public.%I', t);

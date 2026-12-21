@@ -5,6 +5,14 @@ import { linkStatus } from "../../domain/types";
 import { bindDeviceWithToken, confirmManagerBinding, getManagerBindRequest } from "./session";
 import { distributeTips } from "../../domain/tips";
 import { MAX_GUESTS, resolveModifiers, sameModifiers, sortMenu, validateMenuItemInput, type MenuItemInput } from "../../domain/menu";
+import {
+  reservationConflicts,
+  sortReservations,
+  validateReservation,
+  type Reservation,
+  type ReservationInput,
+  type ReservationStatus,
+} from "../../domain/reservations";
 import { firesOnSend, isHeld, MAX_DISCOUNT_PCT, MIN_ADJUST_REASON, planCheckout } from "../../domain/order";
 import { workedHoursByStaff } from "../../domain/timeTracking";
 import { addDays, parseLocalDate, slotTimes, validateRotaShiftInput, type LocalDate, type RotaShift, type RotaShiftInput, type ShiftSwapRequest, type ShiftSwapResolution } from "../../domain/rota";
@@ -62,6 +70,9 @@ import {
   type RotaShiftRow,
   TICKET_SELECT,
   MENU_ITEM_COLUMNS,
+  RESERVATION_COLUMNS,
+  toReservation,
+  type ReservationRow,
   TIME_SESSION_SELECT,
   sessionsToTimeEntries,
   type TimeSessionRow,
@@ -110,6 +121,7 @@ const REALTIME_TABLES: Record<string, ChangedEntity> = {
   time_entries: "time_entries",
   time_entry_breaks: "time_entries",
   shifts: "rota",
+  reservations: "reservations",
   bound_devices: "devices",
   manager_bind_requests: "devices",
   menu_items: "menu",
@@ -596,6 +608,70 @@ export class SupabaseRepository implements Repository {
     );
   }
 
+  // ─── Reservas ──────────────────────────────────────────────────────────────
+
+  async listReservations(range: { from: IsoDateTime; to: IsoDateTime }): Promise<Reservation[]> {
+    const rows = await this.run(
+      this.db
+        .from("reservations")
+        .select(RESERVATION_COLUMNS)
+        .eq("restaurant_id", this.restaurantId)
+        .or(`and(starts_at.gte.${range.from},starts_at.lte.${range.to}),and(kind.eq.walkin,status.eq.waiting)`)
+        .order("starts_at")
+        .limit(500)
+        .returns<ReservationRow[]>(),
+    );
+    return sortReservations(rows.map(toReservation));
+  }
+
+  async upsertReservation(input: ReservationInput): Promise<Reservation> {
+    const check = validateReservation(input);
+    if (!check.ok) throw new RepositoryError("invalid", check.error);
+    const v = check.value;
+    if (v.kind === "booking" && v.tableIds.length > 0) {
+      // Comprobación amable (la definitiva sería una restricción; aquí basta con avisar al reservar).
+      const day = Date.parse(v.at);
+      const others = await this.listReservations({
+        from: new Date(day - 12 * 3_600_000).toISOString(),
+        to: new Date(day + 12 * 3_600_000).toISOString(),
+      });
+      const conflict = reservationConflicts({ id: v.id, at: v.at, durationMin: v.durationMin, tableIds: v.tableIds }, others)[0];
+      if (conflict) throw new RepositoryError("conflict", `Esa mesa ya está reservada a esa hora (${conflict.name})`);
+    }
+    const values = {
+      kind: v.kind,
+      name: v.name,
+      phone: v.phone,
+      party_size: v.partySize,
+      starts_at: v.at,
+      duration_min: v.durationMin,
+      table_ids: v.tableIds,
+      note: v.note,
+    };
+    const q = v.id
+      ? this.db.from("reservations").update(values).eq("restaurant_id", this.restaurantId).eq("id", v.id)
+      : this.db.from("reservations").insert({ ...values, restaurant_id: this.restaurantId, status: v.kind === "walkin" ? "waiting" : "booked" });
+    return toReservation(await this.run(q.select(RESERVATION_COLUMNS).single<ReservationRow>()));
+  }
+
+  async setReservationStatus(id: Id, status: Exclude<ReservationStatus, "seated">): Promise<Reservation> {
+    const row = await this.run(
+      this.db
+        .from("reservations")
+        .update({ status, seated_at: null })
+        .eq("restaurant_id", this.restaurantId)
+        .eq("id", id)
+        .select(RESERVATION_COLUMNS)
+        .single<ReservationRow>(),
+    );
+    return toReservation(row);
+  }
+
+  async seatReservation(id: Id, tableId: Id): Promise<Reservation> {
+    const row = await this.run(this.db.rpc("seat_reservation", { p_reservation_id: id, p_table_id: tableId }).single<ReservationRow>());
+    return toReservation(row);
+  }
+
   // ─── Caja ──────────────────────────────────────────────────────────────────
 
   async getCurrentShift(): Promise<Shift> {
@@ -646,7 +722,14 @@ export class SupabaseRepository implements Repository {
     }
     return payments.map((payment) => {
       const t = payment.ticketId ? tickets.get(payment.ticketId) : undefined;
-      return { payment, lines: t?.lines ?? [], openedAt: t?.openedAt ?? null, waiterStaffId: t?.waiterStaffId ?? payment.staffId };
+      return {
+        payment,
+        lines: t?.lines ?? [],
+        openedAt: t?.openedAt ?? null,
+        waiterStaffId: t?.waiterStaffId ?? payment.staffId,
+        guests: t?.guests ?? null,
+        discountPct: t?.discountPct ?? 0,
+      };
     });
   }
 

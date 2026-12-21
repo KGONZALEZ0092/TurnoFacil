@@ -67,6 +67,14 @@ import {
   type Repository,
   type StaffInput,
 } from "../Repository";
+import {
+  reservationConflicts,
+  sortReservations,
+  validateReservation,
+  type Reservation,
+  type ReservationInput,
+  type ReservationStatus,
+} from "../../domain/reservations";
 import { createDemoState, createNewRestaurantState, type DemoEmail, type DemoState } from "./seed";
 import { formatActivationCode, normalizeActivationCode, validateOnboardingInput, type OnboardingInput } from "../../domain/onboarding";
 import type { ActivationResult, OnboardingService } from "../Onboarding";
@@ -625,7 +633,7 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
       .sort((a, b) => b.paidAt.localeCompare(a.paidAt))
       .map((payment) => {
         const ticket = payment.ticketId ? this.state.closedTickets.find((t) => t.id === payment.ticketId) : undefined;
-        return clone({ payment, lines: ticket?.lines ?? [], openedAt: ticket?.openedAt ?? null, waiterStaffId: ticket?.waiterStaffId ?? payment.staffId });
+        return clone({ payment, lines: ticket?.lines ?? [], openedAt: ticket?.openedAt ?? null, waiterStaffId: ticket?.waiterStaffId ?? payment.staffId, guests: ticket?.guests ?? null, discountPct: ticket?.discountPct ?? 0 });
       });
   }
 
@@ -811,6 +819,77 @@ export class DemoMemoryRepository implements Repository, OnboardingService {
     }
     this.emit("rota");
     return clone(shift);
+  }
+
+  // ─── Reservas ──────────────────────────────────────────────────────────────
+
+  async listReservations(range: { from: IsoDateTime; to: IsoDateTime }): Promise<Reservation[]> {
+    return clone(
+      sortReservations(
+        this.state.reservations.filter((r) => (r.at >= range.from && r.at <= range.to) || (r.kind === "walkin" && r.status === "waiting")),
+      ),
+    );
+  }
+
+  private findReservation(id: Id): Reservation {
+    const r = this.state.reservations.find((x) => x.id === id);
+    if (!r) throw new RepositoryError("not_found", "Reserva no encontrada");
+    return r;
+  }
+
+  async upsertReservation(input: ReservationInput): Promise<Reservation> {
+    const check = validateReservation(input, this.now());
+    if (!check.ok) throw new RepositoryError("invalid", check.error);
+    const v = check.value;
+    for (const t of v.tableIds) {
+      const el = this.findElement(t);
+      if (!isServiceable(el.shape)) throw new RepositoryError("invalid", "Solo se reservan mesas o barras");
+    }
+    const conflict = reservationConflicts({ id: v.id, at: v.at, durationMin: v.durationMin, tableIds: v.tableIds }, this.state.reservations)[0];
+    if (conflict && v.kind === "booking") {
+      const label = this.findElement(conflict.tableIds.find((t) => v.tableIds.includes(t))!).label;
+      throw new RepositoryError("conflict", `La mesa ${label} ya está reservada a esa hora (${conflict.name})`);
+    }
+    let r: Reservation;
+    if (v.id) {
+      r = this.findReservation(v.id);
+      Object.assign(r, { kind: v.kind, name: v.name, phone: v.phone, partySize: v.partySize, at: v.at, durationMin: v.durationMin, tableIds: v.tableIds, note: v.note });
+    } else {
+      r = {
+        id: this.newId("res"), kind: v.kind, name: v.name, phone: v.phone, partySize: v.partySize, at: v.at, durationMin: v.durationMin,
+        tableIds: v.tableIds, note: v.note, status: v.kind === "walkin" ? "waiting" : "booked", createdAt: this.nowIso(), seatedAt: null,
+      };
+      this.state.reservations.push(r);
+    }
+    this.emit("reservations");
+    return clone(r);
+  }
+
+  async setReservationStatus(id: Id, status: Exclude<ReservationStatus, "seated">): Promise<Reservation> {
+    const r = this.findReservation(id);
+    if (status === "waiting" && r.kind !== "walkin") throw new RepositoryError("invalid", "Estado no válido");
+    if (status === "booked" && r.kind !== "booking") throw new RepositoryError("invalid", "Estado no válido");
+    r.status = status;
+    r.seatedAt = null;
+    this.emit("reservations");
+    return clone(r);
+  }
+
+  async seatReservation(id: Id, tableId: Id): Promise<Reservation> {
+    const r = this.findReservation(id);
+    if (r.status !== "booked" && r.status !== "waiting") throw new RepositoryError("conflict", "Esta reserva ya no está pendiente");
+    const table = this.findElement(tableId);
+    if (!isServiceable(table.shape)) throw new RepositoryError("invalid", "Elige una mesa");
+    if (table.status === "occupied" || table.status === "bill_requested" || this.findOpenTicket(tableId)) {
+      throw new RepositoryError("conflict", `La mesa ${table.label} está ocupada`);
+    }
+    const ticket = this.openTicketFor(tableId);
+    ticket.guests = Math.min(MAX_GUESTS, r.partySize);
+    r.status = "seated";
+    r.seatedAt = this.nowIso();
+    if (!r.tableIds.includes(tableId)) r.tableIds = [tableId];
+    (["reservations", "tickets", "floor"] as const).forEach((e) => this.emit(e));
+    return clone(r);
   }
 
   async deleteRotaShift(shiftId: Id): Promise<void> {

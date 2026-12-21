@@ -30,10 +30,10 @@ const METHOD_TONE = {
 
 /** Un día de servicio va de 05:00 a 05:00 (lo cobrado de madrugada cuenta para la noche anterior). */
 const DAY_START_HOUR = 5;
-function serviceDay(now: Date): string {
+export function serviceDay(now: Date): string {
   return toLocalDate(new Date(now.getTime() - DAY_START_HOUR * 3_600_000));
 }
-function dayStart(date: string): Date {
+export function dayStart(date: string): Date {
   const d = parseLocalDate(date);
   d.setHours(DAY_START_HOUR);
   return d;

@@ -68,3 +68,34 @@ describe("comanda: totales, invitaciones y cuenta dividida", () => {
     expect(isOnKds(line({ id: "y", course: 1 }))).toBe(true);
   });
 });
+
+import { computeStats } from "./stats";
+import type { ClosedOrder, Payment } from "./types";
+
+describe("estadísticas", () => {
+  const pay = (id: string, ticketId: string, sub: number, at: string, tip = 0) =>
+    ({ id, ticketId, subtotalCents: sub, tipCents: tip, paidAt: at, staffId: null }) as unknown as Payment;
+  const lines = [
+    line({ id: "a", name: "Caña", priceCents: 260, qty: 4, station: "bar", sentAt: "2026-12-20T20:00:00Z", readyAt: "2026-12-20T20:02:00Z" }),
+    line({ id: "b", name: "Bravas", priceCents: 750, qty: 1, sentAt: "2026-12-20T20:00:00Z", readyAt: "2026-12-20T20:12:00Z" }),
+    line({ id: "c", name: "Croquetas", priceCents: 900, qty: 1, compReason: "casa" }),
+    line({ id: "d", name: "Pulpo", priceCents: 1650, qty: 1, voidReason: "error" }),
+  ];
+  // Cuenta dividida en dos cobros de la misma comanda + otra mesa.
+  const orders: ClosedOrder[] = [
+    { payment: pay("p1", "t1", 900, "2026-12-20T21:10:00Z", 100), lines, openedAt: null, waiterStaffId: "s1", guests: 2, discountPct: 0 },
+    { payment: pay("p2", "t1", 890, "2026-12-20T21:12:00Z"), lines, openedAt: null, waiterStaffId: "s1", guests: 2, discountPct: 0 },
+    { payment: pay("p3", "t2", 520, "2026-12-20T22:00:00Z"), lines: [line({ id: "e", name: "Caña", priceCents: 260, qty: 2, station: "bar" })], openedAt: null, waiterStaffId: "s2", guests: null },
+  ];
+  it("cuenta cada comanda una vez y suma ventas, ticket medio y por comensal", () => {
+    const s = computeStats(orders);
+    expect(s).toMatchObject({ salesCents: 2310, tipsCents: 100, tickets: 2, avgTicketCents: 1155, guests: 2, avgPerGuestCents: 895 });
+    expect(s.topProducts[0]).toEqual({ name: "Caña", qty: 6, revenueCents: 1560 });
+    expect(s.topProducts.find((p) => p.name === "Pulpo")).toBeUndefined();
+    expect(s.comps).toEqual({ count: 1, cents: 900 });
+    expect(s.voids).toEqual({ count: 1, cents: 1650 });
+    expect(s.prepMinutes).toEqual({ bar: 2, kitchen: 12 });
+    expect(s.byWaiter.map((w) => [w.staffId, w.tickets])).toEqual([["s1", 1], ["s2", 1]]);
+    expect(s.byHour.reduce((a, b) => a + b, 0)).toBe(2310);
+  });
+});
