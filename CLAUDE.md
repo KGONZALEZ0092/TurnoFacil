@@ -88,6 +88,9 @@ Entrada rápida: `Soy Camarero`, `Soy Cocina / Barra`, `Soy Gerente` + **Demo gu
   - Cobro con `clientOpId` (idempotente en ambas implementaciones y en `checkout_table`); fichaje con su hora real (`clock(..., { at })`, máx. 12 h atrás, `time_entries.recorded_offline`).
   - Lo que el servidor rechaza al sincronizar se descarta y se avisa (`OfflineStatusBar`). Demo: botón «Probar sin conexión». Supabase: usar `browserStorage()` para que la cola sobreviva a recargas.
   - `public/sw.js`: service worker (solo en build) para abrir la app sin red; no guarda llamadas a Supabase.
+- **Instalar como app (PWA)**: `public/manifest.webmanifest` con iconos en `public/icons/` (normales y *maskable*, `apple-touch-icon`, favicon). Los PNG se generan desde los SVG con `node scripts/make-icons.cjs` (Chromium de Playwright) y se suben al repo.
+  - `src/features/pwa/installPrompt.ts`: guarda `beforeinstallprompt` al arrancar (`captureInstallPrompt` en `main.tsx`; así no sale la barra automática, tampoco en la carta del cliente). `InstallAppButton` («Instalar app») en el acceso de la demo y en la entrada de producción: abre el diálogo del navegador o, en iPhone/iPad, explica Compartir → Añadir a pantalla de inicio. Oculto si ya está instalada.
+  - En iPhone la app instalada no comparte sesión con Safari: hay que instalarla antes de vincular el dispositivo o entrar con el enlace del email.
 - `src/domain/`: tipos y lógica pura (cobro, propinas, fichajes, KDS, plano). Sin dependencias de UI ni backend. Importes en céntimos.
 - `src/repositories/Repository.ts`: interfaz común, ligada a un `restaurantId`.
   - `demo/DemoMemoryRepository.ts` + `demo/seed.ts` (Bar La Esquina).

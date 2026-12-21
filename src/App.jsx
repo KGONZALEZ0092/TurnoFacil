@@ -21,6 +21,7 @@ import { WelcomeGuide } from "./features/onboarding/WelcomeGuide";
 import { ElementStylePanel } from "./features/floor/ElementStylePanel";
 import { ZoneBackgroundControls } from "./features/floor/ZoneBackgroundControls";
 import { STYLE_SWATCH, styleFill } from "./features/floor/palette";
+import { InstallAppButton } from "./features/pwa/InstallAppButton";
 import { OfflineStatusBar } from "./features/offline/OfflineStatusBar";
 import { TeamPanel } from "./features/team/TeamPanel";
 import { KioskScreen } from "./features/team/KioskScreen";
@@ -1352,6 +1353,7 @@ export default function App({ production = null } = {}) {
             )}
 
             <div className="flex flex-wrap justify-center gap-2">
+              <InstallAppButton />
               {!production && (
               <button
                 type="button"

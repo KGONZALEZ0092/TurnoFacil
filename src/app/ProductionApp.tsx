@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { InstallAppButton } from "../features/pwa/InstallAppButton";
 import { KeyRound, Loader2, LogOut, Mail, QrCode, Store } from "lucide-react";
 import App from "../App.jsx";
 import type { DeviceRole, Id, ManagerBindRequest } from "../domain/types";
@@ -285,6 +286,9 @@ function LoginScreen({ sentTo, note, error, busy, onSend }: { sentTo?: string; n
           </button>
         )}
       </section>
+      <div className="flex justify-center">
+        <InstallAppButton />
+      </div>
       <a href={`${import.meta.env.BASE_URL}?demo`} className="block text-center text-sm font-bold text-emerald-700 underline dark:text-emerald-400">
         Ver la demo (Bar La Esquina)
       </a>

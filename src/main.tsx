@@ -6,7 +6,11 @@ import { createDemoRepository, createSupabaseGuestMenu, isSupabaseConfigured } f
 import { GuestMenuPage } from "./features/guest/GuestMenuPage";
 import { memoryStorage, withOfflineQueue } from "./repositories/offline/OfflineRepository";
 import { RepositoryProvider } from "./repositories/react";
+import { captureInstallPrompt } from "./features/pwa/installPrompt";
 import "./index.css";
+
+// Guarda el aviso de instalación del navegador para el botón «Instalar app».
+captureInstallPrompt();
 
 // Producción (Supabase) solo si se pide expresamente con VITE_BACKEND=supabase y hay URL y clave en .env:
 // así la demo publicada (GitHub Pages) no depende de que la migración esté aplicada.

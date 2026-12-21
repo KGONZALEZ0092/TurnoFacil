@@ -2,8 +2,8 @@
 // - Páginas: primero la red (para tener siempre la última versión); sin red, la copia guardada.
 // - Ficheros con hash (/assets/): primero la caché (no cambian nunca).
 // - Nunca guarda llamadas a otros dominios (Supabase): los datos van por la cola offline de la app.
-const CACHE = "tf-app-v1";
-const SHELL = ["./", "./index.html", "./manifest.webmanifest"];
+const CACHE = "tf-app-v2";
+const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icons/icon.svg", "./icons/icon-192.png", "./icons/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();
